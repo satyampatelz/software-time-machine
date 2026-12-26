@@ -150,6 +150,44 @@ SDK runs use the same shapes (delay 1–30 ms, drop 5%, duplicate 5%,
 partition, pause, crash/restart) with windows derived from the seed;
 each can be switched off via `Faults(...)`.
 
+### Fault intensity (`--intensity mild|normal|brutal`)
+
+The table above is the `normal` level: the original fault model,
+default everywhere, bit-identical for every seed (pinned by
+regression hashes). `mild` and `brutal` scale the same model:
+whether the partition/crash/pause fire at all (enable rolls on a
+separate `faults:intensity` stream, compared against per-level
+probabilities -- 0.3 at mild, 1.0 at normal and brutal), window
+lengths, raw and synced clock-skew caps, corruption probability
+(0.05 / 0.2 / 0.8, gated on the crash firing, as corruption is
+modelled just before it), and the network parameters (transit slow
+tail, debit delay, duplicate probability, replication drop and
+delay). Design choices that keep this honest:
+
+- **Same streams, same draw order.** Intensity changes thresholds
+  and ranges, never stream layout, so a seed is the same world at
+  every level and fault occurrence is monotone in intensity for a
+  given seed. The enable rolls live on their own stream precisely
+  so `normal` (probability 1.0, the original always-fires model)
+  needs no new draws on the `faults` stream.
+- **The expiry bound scales with synced skew.** Brutal synced
+  clocks are only within ±60 ms, so the quorum time-interval bound
+  widens to 60 ms; safety still never depends on one clock, it just
+  rejects more often as expiry-uncertain. The bound is also widened
+  automatically if a fault override injects larger synced skews.
+- **Safety vs liveness is the measured output.** Fixed is 0/500 at
+  every level; what brutal costs is committed payments (average
+  7.1 of 40 per seed, the rest safely rejected). See RESULTS.md.
+- Like profile, intensity is a hunt-level choice carried on the
+  genome, not a mutation dimension, and no per-level coverage
+  feature is added (it would be trivially discovered and would make
+  cross-level coverage misleading). Mutation operators read the
+  genome level's fault schedule, so they aim at the right windows.
+- A fault override that aims a fault (its node/window) implies it
+  fires, even if the seed's mild enable roll said no; an explicit
+  `*_enabled` override always wins. Targeted tests never silently
+  no-op.
+
 ## Invariants
 
 Checked at the end of every ledger run (`Cluster.verdict()`); any

@@ -9,6 +9,28 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **Fault intensity levels** (`--intensity` on run/replay/search/
+  compare/shrink/hunt/breakdown; `Cluster(intensity=...)`,
+  `fault_schedule(..., intensity=...)`): `mild` (partition/crash/
+  pause fire in ~30% of seeds, short windows, raw skew up to
+  ±60ms, corruption ~1% of seeds, 5% replication drop), `normal`
+  (default, bit-identical to pre-intensity runs -- same trace
+  hashes, same 430/500), `brutal` (everything fires early and long:
+  partition window averaging ~700ms, pause up to 500ms, raw skew up
+  to ±400ms with the synced expiry bound widened to ±60ms,
+  corruption in 416/500 seeds, 50% replication drop, 5% duplicates,
+  20% transit slow tail). Same labelled RNG streams and draw order
+  at every level -- only thresholds/ranges change -- so fault
+  occurrence is monotone per seed. Measured 500 seeds per level:
+  buggy mild 201/500 (history 195), normal 430 (387), brutal 454
+  (417); fixed 0/500 at every level. Brutal's cost to fixed is
+  liveness, measured: average committed payments per seed 37.8/40
+  (mild), 23.3 (normal), 7.1 (brutal), the rest safely rejected.
+  Intensity is a hunt-level choice like profile; shrink replays
+  under the chosen level; the HTML report shows the level and marks
+  faults the intensity roll skipped. `test_intensity.py` adds 17
+  tests (suite now 167).
+
 - **SDK example 3: replicated job queue** (`example_queue.py`,
   `test_queue.py` adds 8 tests; suite now 150). 12 jobs, 3 worker
   nodes, full fault model, 200 seeds: buggy (claim = pop from local
