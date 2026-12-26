@@ -44,6 +44,10 @@ can be **replayed exactly**, event by event.
   worlds, so `compare`/`search` evaluate seed ranges across worker
   processes with deterministic aggregation -- identical counts and the
   same first failing seed for any worker count, proven by tests.
+- An **SDK** (`sdk.py`): your own Python service class runs as N
+  replicas under the same faults, with invariants checked against
+  replicas + client history and seed search with exact replay (see
+  the SDK section below).
 - A **trace shrinker** (`shrink.py`): delta-debugging minimization that
   reduces a failing 40-payment workload to the smallest reproducing
   case (seed 2 shrinks 40 -> 3 payments). This works because every
@@ -137,6 +141,67 @@ corruption still invalidates it, took sequential throughput from
 ~29 to ~45 seeds/sec (buggy) and ~41 to ~61 (fixed) with verdicts,
 features, and trace hashes bit-identical over 200 seeds per mode.
 
+## SDK: run your own service inside the machine
+
+`sdk.py` lets you put your own Python service under the same fault
+model. Write a plain class; each method is a handler receiving a
+context (`ctx`) first. The machine runs N replicas, delivers client
+operations as messages with delay/drop/duplicate/partition/pause/
+crash-restart faults from the seed, and checks your invariants against
+the final replicas plus the client-visible history.
+
+```python
+from sdk import Machine, Op, search
+
+class Counter:
+    def __init__(self):
+        self.n = 0
+    def inc(self, ctx):
+        self.n += 1
+        return self.n
+
+workload = [Op("inc", at_ms=i * 10) for i in range(30)]
+
+def no_lost_increments(replicas, history):
+    acked = {h["op_id"] for h in history if h["status"] == "ok"}
+    if any(r.n != len(acked) for r in replicas):
+        return f"replicas {[r.n for r in replicas]} != {len(acked)} acked"
+
+result = Machine(Counter, nodes=3, seed=0).run(workload, [no_lost_increments])
+found = search(Counter, workload, [no_lost_increments], seeds=200)
+if found.seed is not None:
+    replay = found.replay()   # identical trace hash, guaranteed
+```
+
+The context gives handlers virtual time (`ctx.now()`), seeded
+randomness (`ctx.rng(label)`), the operation's idempotency key
+(`ctx.request_id`), async replica messages (`ctx.send`), synchronous
+quorum RPC (`ctx.query`, raises `NodeUnavailable` when a peer is down,
+paused, partitioned away, or dropped), reachable-peer discovery
+(`ctx.reachable_peers()`), and local timers for gossip
+(`ctx.after(...)`, armed from an optional `on_start(ctx)` hook).
+Crash/restart restores a disk snapshot taken after every handler --
+deep copy of `__dict__` by default, or your own
+`snapshot()`/`restore(state)` to control what survives.
+
+Two runnable examples, buggy vs fixed, measured over 200 seeds each
+under the full fault model:
+
+```
+python3 example_counter.py
+buggy: 200/200 seeds broke the invariant (lost/double increments)
+fixed:   0/200 seeds broke the invariant   (idempotency keys + gossip)
+
+python3 example_kv.py
+buggy: 186/200 seeds had a stale read      (broadcast + local read)
+fixed:   0/200 seeds had a stale read      (quorum write + quorum read)
+```
+
+Honest scope: this is single-process deterministic simulation of
+Python services written against this API -- the service must use
+`ctx` for time, randomness, and messaging. It is not a hypervisor
+and cannot run arbitrary binaries or unmodified production code.
+
 ## Run it
 
 ```bash
@@ -150,7 +215,9 @@ python3 cli.py hunt    --mode buggy --budget 200 --compare
 python3 cli.py run     --mode fixed --seed 42 --payments 60 --report report.json
 python3 cli.py run     --mode buggy --seed 0 --history   # what the customer saw
 python3 demo.py                              # the original 1-node example
-python3 -m unittest test_time_machine test_cluster test_shrink test_hunt test_faults test_history test_parallel -v
+python3 example_counter.py                   # SDK: buggy vs fixed counter
+python3 example_kv.py                        # SDK: buggy vs fixed KV store
+python3 -m unittest test_time_machine test_cluster test_shrink test_hunt test_faults test_history test_parallel test_sdk -v
 ```
 
 No dependencies. Python 3.10+.
@@ -168,11 +235,17 @@ No dependencies. Python 3.10+.
 7. `history.py` -- client-visible history recording + checker
    (read-your-writes, monotonic reads, phantom commits, ack honesty,
    read consistency).
-8. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
+8. `sdk.py` -- run your own Python service inside the machine:
+   replicas, fault-injected message delivery, ctx (virtual time,
+   seeded RNG, send/query/timers), disk snapshot/restore on crash,
+   invariants over replicas + client history, seed search + replay.
+   `example_counter.py` / `example_kv.py` -- buggy vs fixed services
+   with measured failure rates.
+9. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
    single-node example: Ram has 1000, two payments of 700, balance -400.
-9. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
+10. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
    `test_hunt.py`, `test_faults.py`, `test_history.py`,
-   `test_parallel.py` -- 57 tests,
+   `test_parallel.py`, `test_sdk.py` -- 68 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -198,5 +271,5 @@ why" into "seed 2, one payment, here is the exact moment it broke."
 - [x] Multi-node ledger with quorum commit
 - [x] Coverage-guided seed search instead of blind seeds
 - [x] Client history checker: what the customer saw must be true
-- [ ] SDK so a real service can run inside the machine
+- [x] SDK so a real service can run inside the machine
 - [x] Shrink a failing trace to the smallest reproducing case
