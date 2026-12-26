@@ -33,6 +33,7 @@ CLASSES = [
     "history:phantom-commit",
     "history:ack-honesty",
     "history:read-consistency",
+    "history:serializability",
     "other",
 ]
 
@@ -42,6 +43,7 @@ _HISTORY_PREFIXES = (
     "phantom-commit",
     "ack-honesty",
     "read-consistency",
+    "serializability",
 )
 
 _DOUBLE_APPLY = re.compile(r"applied \d+ times")
