@@ -63,8 +63,11 @@ class Engine:
     def after(self, delay: int, name: str, action: Callable[[], str]) -> None:
         self.schedule(self.now + delay, name, action)
 
-    def run(self, after_each: Callable[[], None] | None = None) -> None:
+    def run(self, after_each: Callable[[], None] | None = None,
+            until: int | None = None) -> None:
         while self._queue:
+            if until is not None and self._queue[0].at > until:
+                break
             event = heapq.heappop(self._queue)
             self.now = event.at
             detail = event.action()
