@@ -1,0 +1,93 @@
+# Changelog
+
+All notable changes to this project. Numbers are measured on the build
+VM with the commands in the README; failure counts are seeds (of 500,
+40 payments each) in which buggy mode broke at least one rule, with
+fixed mode at 0/500 in every entry unless stated otherwise.
+
+## [0.1.0] - 2026-12-27
+
+First packaged release: `pip install .`, `time-machine` console script,
+CI on Python 3.10/3.11/3.12, 68 tests, zero runtime dependencies.
+
+### Added
+
+- **Deterministic engine** (`engine.py`): virtual millisecond clock,
+  hash-derived event ordering, labelled seeded RNG streams
+  (`derive_seed(seed, label)`), compositional determinism (per-payment
+  fault streams, so removing a payment never changes another payment's
+  fate), and a SHA-256 trace hash fingerprinting every run for exact
+  replay.
+- **3-node replicated payment ledger** (`cluster.py`) in `buggy` and
+  `fixed` modes over the same workload and faults. Buggy: single-node
+  accept, check-now-debit-later, best-effort replication, no idempotency,
+  trusts its skewed clock, replays WAL unchecked, single-replica reads.
+  Fixed: quorum commit (2 of 3), atomic check-and-debit, idempotency
+  keys, synced clocks with TrueTime-style quorum-interval expiry,
+  per-entry WAL checksums with quarantine + peer recovery, quorum reads
+  with WAL catch-up, anti-entropy gossip every 100 ms.
+- **Fault model**, all seed-derived and healed before final sync:
+  network delay (95% transit 0–100 ms, 5% slow tail 100–320 ms),
+  replication drop (25%), duplicate delivery (~1%), network partition
+  + heal, crash/restart with WAL recovery, clock skew (±200 ms raw,
+  ±20 ms after sync) with payment expiry (220 ms TTL), long node pause
+  (100–250 ms freeze, queued messages burst on wake), and disk
+  corruption (one WAL amount flipped before the crash, ~1/5 of seeds).
+- **Invariant checking** on every run: no negative balance, money
+  conserved, no double-apply, no undetected WAL checksum mismatch, no
+  expired payment committed, replica convergence.
+- **Client history checker** (`history.py`): every payment and balance
+  read recorded as the client saw it; read-your-writes, monotonic
+  reads, no phantom commits, ack honesty, and read consistency checked
+  (linearizability-style properties, not a full linearizability proof).
+- **Trace shrinker** (`shrink.py`): delta-debugging minimization to a
+  1-minimal failing workload (seed 2: 40 → 3 payments).
+- **Coverage-guided hunt** (`hunt.py`): 55 coverage features, corpus of
+  `(seed, workload)` genomes, 9 workload mutation operators aimed at
+  the fault timeline, budget counted in cluster runs like the blind
+  baseline.
+- **Parallel seed search** (`parallel.py`): multiprocessing evaluation
+  with deterministic aggregation (identical counts and first failing
+  seed for any worker count); `bench` command reporting seeds/sec,
+  events/sec, and speedup with pool startup included.
+- **SDK** (`sdk.py`): run your own Python service class as N replicas
+  under the same faults — `ctx` with virtual time, seeded RNG,
+  idempotency key, async `send`, synchronous `query` (raises
+  `NodeUnavailable`), reachable peers, timers/`on_start`, disk
+  snapshot/restore on crash (deepcopy `__dict__` default or custom
+  `snapshot()`/`restore()`), invariants over replicas + client history,
+  and `search()` with exact `replay()`.
+- **Examples**: `demo.py` (single-node double-spend, balance −400,
+  replay hash identical, fixed 0/1000), `example_counter.py` (buggy
+  200/200 seeds broke the invariant, fixed 0/200), `example_kv.py`
+  (buggy 186/200 stale reads, fixed 0/200).
+- **CLI** (`cli.py`, console script `time-machine`): `run` (with
+  `--trace`, `--history`, JSON `--report`), `search`, `replay`,
+  `shrink`, `hunt --compare`, `compare`, `bench`; `--workers` on
+  search/compare.
+- **Packaging**: `pyproject.toml` (flat `py-modules` layout, Python
+  ≥3.10, MIT license), GitHub Actions CI (install, full test suite,
+  compare smoke, examples smoke on 3.10/3.11/3.12).
+- **Docs**: README with measured results, ARCHITECTURE.md (determinism,
+  fault model, invariants, hunt/shrinker/SDK design, limitations vs
+  hypervisor DST), CONTRIBUTING.md (determinism rules and checklists).
+
+### Measured at release
+
+```
+compare --seeds 500:   buggy 430/500 broke a rule (history 387/500)
+                       fixed   0/500 (history 0/500)
+hunt budget 200:       buggy 175 failures, 47/55 features
+                       blind 182 failures, 44/55 features
+                       fixed hunt 0 failures, 35/55 features
+shrink seed 2:         40 -> 3 payments, 1-minimal
+bench --seeds 150:     ~58 seeds/sec (1 worker) on the shared build VM;
+                       parallel speedup 1.0x-1.6x observed there
+tests:                 68/68 passing
+```
+
+Failure-count history, for honesty about what each addition changed:
+168/500 (first cluster) → 132/500 (compositional-determinism refactor)
+→ 294/500 (clock skew / pause / disk corruption faults) → 430/500
+(client history checker; history violations alone 387/500). Fixed mode
+stayed at 0/500 throughout.
