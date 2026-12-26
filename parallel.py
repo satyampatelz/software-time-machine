@@ -24,8 +24,9 @@ from cluster import Cluster
 SEQUENTIAL_THRESHOLD = 16
 
 
-def _summarize(seed: int, mode: str, payments: int) -> dict:
-    verdict = Cluster(seed, mode, payments=payments).run()
+def _summarize(seed: int, mode: str, payments: int,
+               nodes: int = 3) -> dict:
+    verdict = Cluster(seed, mode, payments=payments, nodes=nodes).run()
     return {
         "seed": seed,
         "ok": verdict["ok"],
@@ -35,10 +36,10 @@ def _summarize(seed: int, mode: str, payments: int) -> dict:
     }
 
 
-def _evaluate_chunk(task: tuple[list[int], str, int]) -> list[dict]:
+def _evaluate_chunk(task: tuple[list[int], str, int, int]) -> list[dict]:
     """Top-level (picklable) worker: evaluate one chunk of seeds."""
-    seeds, mode, payments = task
-    return [_summarize(seed, mode, payments) for seed in seeds]
+    seeds, mode, payments, nodes = task
+    return [_summarize(seed, mode, payments, nodes) for seed in seeds]
 
 
 def _chunks(seeds: list[int], workers: int) -> list[list[int]]:
@@ -49,7 +50,7 @@ def _chunks(seeds: list[int], workers: int) -> list[list[int]]:
 
 
 def evaluate_seeds(seeds, mode: str, payments: int = 40,
-                   workers: int | None = None) -> dict:
+                   workers: int | None = None, nodes: int = 3) -> dict:
     """Evaluate every seed in ``seeds`` for one mode.
 
     Returns a deterministic aggregate, identical for any worker count.
@@ -62,10 +63,11 @@ def evaluate_seeds(seeds, mode: str, payments: int = 40,
     workers = max(1, min(workers, len(seed_list) or 1))
 
     if workers == 1 or len(seed_list) < SEQUENTIAL_THRESHOLD:
-        summaries = [_summarize(s, mode, payments) for s in seed_list]
+        summaries = [_summarize(s, mode, payments, nodes)
+                     for s in seed_list]
         used_workers = 1
     else:
-        tasks = [(chunk, mode, payments)
+        tasks = [(chunk, mode, payments, nodes)
                  for chunk in _chunks(seed_list, workers)]
         # fork where available: workers inherit the imported modules,
         # so startup is cheap and no re-import surprises in tests.
@@ -82,6 +84,7 @@ def evaluate_seeds(seeds, mode: str, payments: int = 40,
     failures = [s for s in summaries if not s["ok"]]
     return {
         "mode": mode,
+        "nodes": nodes,
         "total": len(summaries),
         "failures": len(failures),
         "failure_seeds": [s["seed"] for s in failures],
@@ -95,11 +98,13 @@ def evaluate_seeds(seeds, mode: str, payments: int = 40,
 
 
 def compare_modes(seeds: int, payments: int = 40,
-                  workers: int | None = None) -> dict[str, dict]:
+                  workers: int | None = None,
+                  nodes: int = 3) -> dict[str, dict]:
     """Buggy vs fixed over seeds 0..seeds-1, aggregated deterministically."""
     if seeds < 0:
         raise ValueError(f"seeds must be >= 0, got {seeds}")
-    return {mode: evaluate_seeds(range(seeds), mode, payments, workers)
+    return {mode: evaluate_seeds(range(seeds), mode, payments,
+                                     workers, nodes=nodes)
             for mode in ("buggy", "fixed")}
 
 
@@ -116,7 +121,8 @@ def default_worker_counts() -> list[int]:
 
 
 def bench(seeds: int = 100, payments: int = 40,
-          worker_counts: list[int] | None = None) -> list[dict]:
+          worker_counts: list[int] | None = None,
+          nodes: int = 3) -> list[dict]:
     """Time the compare workload (``seeds`` per mode, both modes) at
     each worker count. Pool startup is included in parallel timings --
     that is the honest cost a user pays. Failure counts are returned
@@ -131,7 +137,7 @@ def bench(seeds: int = 100, payments: int = 40,
     rows = []
     for workers in worker_counts:
         start = time.perf_counter()
-        result = compare_modes(seeds, payments, workers)
+        result = compare_modes(seeds, payments, workers, nodes=nodes)
         seconds = time.perf_counter() - start
         runs = sum(r["total"] for r in result.values())
         events = sum(r["events"] for r in result.values())

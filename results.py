@@ -70,8 +70,9 @@ def classify_problem(problem: str) -> str:
     return "other"
 
 
-def _summarize(seed: int, mode: str, payments: int) -> dict:
-    verdict = Cluster(seed, mode, payments=payments).run()
+def _summarize(seed: int, mode: str, payments: int,
+               nodes: int = 3) -> dict:
+    verdict = Cluster(seed, mode, payments=payments, nodes=nodes).run()
     classes = [classify_problem(p) for p in verdict["problems"]]
     return {
         "seed": seed,
@@ -82,9 +83,9 @@ def _summarize(seed: int, mode: str, payments: int) -> dict:
     }
 
 
-def _chunk(task: tuple[list[int], str, int]) -> list[dict]:
-    seeds, mode, payments = task
-    return [_summarize(seed, mode, payments) for seed in seeds]
+def _chunk(task: tuple[list[int], str, int, int]) -> list[dict]:
+    seeds, mode, payments, nodes = task
+    return [_summarize(seed, mode, payments, nodes) for seed in seeds]
 
 
 def aggregate(summaries: list[dict]) -> dict:
@@ -113,7 +114,7 @@ def aggregate(summaries: list[dict]) -> dict:
 
 
 def breakdown(seeds: int, mode: str = "buggy", payments: int = 40,
-              workers: int | None = None) -> dict:
+              workers: int | None = None, nodes: int = 3) -> dict:
     """Run seeds 0..seeds-1 for one mode and break failures down by kind."""
     if seeds < 0:
         raise ValueError(f"seeds must be >= 0, got {seeds}")
@@ -125,11 +126,12 @@ def breakdown(seeds: int, mode: str = "buggy", payments: int = 40,
     workers = max(1, min(workers, len(seed_list) or 1))
 
     if workers == 1 or len(seed_list) < 16:
-        summaries = [_summarize(s, mode, payments) for s in seed_list]
+        summaries = [_summarize(s, mode, payments, nodes)
+                     for s in seed_list]
         used = 1
     else:
         size = max(1, -(-len(seed_list) // (workers * 4)))
-        tasks = [(seed_list[i:i + size], mode, payments)
+        tasks = [(seed_list[i:i + size], mode, payments, nodes)
                  for i in range(0, len(seed_list), size)]
         ctx = (multiprocessing.get_context("fork")
                if "fork" in multiprocessing.get_all_start_methods()
@@ -139,7 +141,8 @@ def breakdown(seeds: int, mode: str = "buggy", payments: int = 40,
         used = workers
 
     result = aggregate(summaries)
-    result.update({"mode": mode, "payments": payments, "workers": used})
+    result.update({"mode": mode, "payments": payments,
+                   "workers": used, "nodes": nodes})
     return result
 
 
@@ -148,7 +151,8 @@ def format_breakdown(result: dict) -> str:
     failures = result["failures"]
     lines = [
         f"mode={result['mode']} seeds={total} "
-        f"payments/run={result['payments']} workers={result['workers']}",
+        f"payments/run={result['payments']} workers={result['workers']} "
+        f"nodes={result.get('nodes', 3)}",
         f"failing seeds: {failures}/{total} "
         f"({100 * failures / total:.1f}% of seeds)" if total else
         "failing seeds: 0/0",
