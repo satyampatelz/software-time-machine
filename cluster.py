@@ -44,6 +44,15 @@ profiles existed), ``bursty`` (payments arrive in tight bursts),
 huge payments near/over the balance among small ones). Each profile
 stresses a different contention shape; the fault model, the reads,
 and the invariants are the same for all of them.
+
+Fault severity is configurable too (``intensity=``): ``normal`` (the
+default; every existing seed's run is bit-identical to before
+intensities existed), ``mild`` (faults are rarer, shorter, and
+smaller -- a healthy production day), and ``brutal`` (partition,
+crash, pause, and corruption are near-certain, long, and large, with
+heavy drop/duplicate/delay -- a very bad day). Intensity scales
+thresholds and ranges on the same labelled RNG streams, so a seed is
+the same world at every level, just with the dial turned.
 """
 
 from __future__ import annotations
@@ -113,21 +122,114 @@ def quorum_size(nodes: int) -> int:
     return nodes // 2 + 1
 
 
-def fault_schedule(seed: int, nodes: int = 3) -> dict:
+# Fault severity levels. ``normal`` is the original fault model and
+# the default everywhere; its parameters are exactly the constants
+# the schedule and payment path used before intensities existed, so
+# every existing seed produces the identical run (same trace hash).
+# ``mild`` makes each fault rarer/shorter/smaller; ``brutal`` makes
+# them near-certain/longer/larger. The same labelled RNG streams are
+# drawn in the same order at every level -- only thresholds and
+# ranges change -- so a seed is recognisably the same world with the
+# dial turned, and fault occurrence is monotone in intensity (a fault
+# that fires at mild also fires at normal and brutal for that seed).
+INTENSITIES = ("mild", "normal", "brutal")
+
+FAULT_PARAMS = {
+    "mild": {
+        # Partition / crash / pause may not happen at all.
+        "partition_p": 0.3, "partition_start": (50, 150),
+        "partition_heal": (200, 300),
+        "crash_p": 0.3, "crash_at": (80, 250),
+        "restart_delay": (30, 80),
+        "raw_skew_ms": 60, "synced_skew_ms": 5,
+        "pause_p": 0.3, "pause_start": (60, 200),
+        "pause_duration": (50, 100),
+        "corruption_p": 0.05,
+        # Network: fast transit, tiny slow tail, rare drop/duplicate.
+        "transit_fast_p": 0.99, "transit_fast": (0, 60),
+        "transit_tail": (100, 260),
+        "debit_delay": (0, 10), "duplicate_p": 0.002,
+        "replication_drop_p": 0.05, "replication_delay": (0, 15),
+    },
+    "normal": {
+        "partition_p": 1.0, "partition_start": (50, 150),
+        "partition_heal": (300, 450),
+        "crash_p": 1.0, "crash_at": (80, 250),
+        "restart_delay": (50, 150),
+        "raw_skew_ms": MAX_CLOCK_SKEW_MS,
+        "synced_skew_ms": SYNCED_SKEW_BOUND_MS,
+        "pause_p": 1.0, "pause_start": (60, 200),
+        "pause_duration": (100, 250),
+        "corruption_p": 0.2,
+        "transit_fast_p": 0.95, "transit_fast": (0, 100),
+        "transit_tail": (100, MAX_TRANSIT_MS + 70),
+        "debit_delay": (0, 30), "duplicate_p": 0.01,
+        "replication_drop_p": 0.25, "replication_delay": (0, 40),
+    },
+    "brutal": {
+        # Everything fires, early, and for a long time. The partition
+        # alone outlasts most of the workload window; combined with
+        # the crash and the freeze, a majority is often unavailable
+        # (fixed mode must reject safely -- liveness suffers, safety
+        # must not). Synced skew grows too, and the quorum expiry
+        # interval bound grows with it, so expiry safety still never
+        # depends on one clock.
+        "partition_p": 1.0, "partition_start": (20, 80),
+        "partition_heal": (600, 900),
+        "crash_p": 1.0, "crash_at": (50, 150),
+        "restart_delay": (200, 400),
+        "raw_skew_ms": 400, "synced_skew_ms": 60,
+        "pause_p": 1.0, "pause_start": (40, 120),
+        "pause_duration": (300, 500),
+        "corruption_p": 0.8,
+        "transit_fast_p": 0.80, "transit_fast": (0, 150),
+        "transit_tail": (100, 450),
+        "debit_delay": (0, 80), "duplicate_p": 0.05,
+        "replication_drop_p": 0.5, "replication_delay": (0, 100),
+    },
+}
+
+
+def validate_intensity(intensity: str) -> str:
+    """Return ``intensity`` if known, else raise ValueError listing
+    the choices (same clean-error style as profile validation)."""
+    if intensity not in INTENSITIES:
+        raise ValueError(
+            f"intensity must be one of {', '.join(INTENSITIES)}, "
+            f"got {intensity!r}")
+    return intensity
+
+
+def fault_schedule(seed: int, nodes: int = 3,
+                   intensity: str = "normal") -> dict:
     """The fault timeline for a seed, from its own RNG stream.
 
     Pure function of the seed: the hunt mutations use it to aim
     payments into the partition / crash windows on purpose.
 
-    For the default ``nodes=3`` the draw order and values match the
-    original inline schedule exactly, so every existing seed produces
-    the identical run (same trace hash) as before N-node support.
-    For other sizes the partition cuts off a seed-chosen minority
-    subset (size < quorum, so the majority side can still commit in
-    fixed mode and the minority side provably cannot); a single node
-    cannot be partitioned at all.
+    For the defaults ``nodes=3, intensity="normal"`` the draw order
+    and values match the original inline schedule exactly, so every
+    existing seed produces the identical run (same trace hash) as
+    before N-node support and intensities. For other sizes the
+    partition cuts off a seed-chosen minority subset (size < quorum,
+    so the majority side can still commit in fixed mode and the
+    minority side provably cannot); a single node cannot be
+    partitioned at all.
+
+    Whether the partition / crash / pause fire at all is decided by
+    enable rolls on a separate ``faults:intensity`` stream, compared
+    against the level's probability. Keeping them off the main
+    ``faults`` stream is what lets ``normal`` (probability 1.0, the
+    original always-fires model) stay bit-identical, and comparing
+    the same rolls against higher thresholds is what makes fault
+    occurrence monotone in intensity for a given seed.
     """
+    params = FAULT_PARAMS[validate_intensity(intensity)]
     quorum = quorum_size(nodes)
+    enable = Engine(seed).rng_for("faults:intensity")
+    partition_enabled = enable.random() < params["partition_p"]
+    crash_enabled = enable.random() < params["crash_p"]
+    pause_enabled = enable.random() < params["pause_p"]
     rng = Engine(seed).rng_for("faults")
     cut = rng.randrange(nodes)
     if nodes == 3:
@@ -138,35 +240,50 @@ def fault_schedule(seed: int, nodes: int = 3) -> dict:
         size = rng.randint(1, quorum - 1)
         others = [n for n in range(nodes) if n != cut]
         partition_nodes = sorted([cut] + rng.sample(others, size - 1))
-    start, heal = rng.randint(50, 150), rng.randint(300, 450)
+    start = rng.randint(*params["partition_start"])
+    heal = rng.randint(*params["partition_heal"])
     victim = rng.randrange(nodes)
-    crash_at = rng.randint(80, 250)
-    restart_at = crash_at + rng.randint(50, 150)
+    crash_at = rng.randint(*params["crash_at"])
+    restart_at = crash_at + rng.randint(*params["restart_delay"])
     # B3 faults, drawn after the original schedule so the partition /
     # crash timeline for a seed is unchanged from earlier batches.
-    clock_skews = [rng.randint(-MAX_CLOCK_SKEW_MS, MAX_CLOCK_SKEW_MS)
+    raw_skew = params["raw_skew_ms"]
+    clock_skews = [rng.randint(-raw_skew, raw_skew)
                    for _ in range(nodes)]
-    synced_skews = [rng.randint(-SYNCED_SKEW_BOUND_MS, SYNCED_SKEW_BOUND_MS)
+    synced_skew = params["synced_skew_ms"]
+    synced_skews = [rng.randint(-synced_skew, synced_skew)
                     for _ in range(nodes)]
     pause_node = rng.randrange(nodes)
-    pause_start = rng.randint(60, 200)
-    pause_end = pause_start + rng.randint(100, 250)
+    pause_start = rng.randint(*params["pause_start"])
+    pause_end = pause_start + rng.randint(*params["pause_duration"])
     return {"cut_node": cut, "partition_nodes": partition_nodes,
             "nodes": nodes, "quorum": quorum,
+            "intensity": intensity,
+            "partition_enabled": partition_enabled,
+            "crash_enabled": crash_enabled,
+            "pause_enabled": pause_enabled,
             "partition_start": start,
             "partition_heal": heal, "crash_node": victim,
             "crash_at": crash_at, "restart_at": restart_at,
             "clock_skews": clock_skews, "synced_skews": synced_skews,
+            # Bound the quorum expiry interval must use: synced
+            # readings are within this of true time at this level.
+            "synced_skew_bound": synced_skew,
             "pause_node": pause_node, "pause_start": pause_start,
             "pause_end": pause_end,
             # One WAL entry on the crash victim's disk is corrupted
-            # just before it crashes, so restart must face it.
+            # just before it crashes, so restart must face it. Gated
+            # on the crash firing: corruption without the crash would
+            # be a different fault than the one modelled. (At normal
+            # intensity the crash always fires, so this gate changes
+            # nothing there.) Disk corruption is rare in real life;
+            # injecting it in every run would saturate the buggy
+            # failure rate and hide the other faults. About a fifth
+            # of normal seeds get it.
             "corruption_node": victim,
             "corruption_at": max(1, crash_at - 5),
-            # Disk corruption is rare in real life; injecting it in
-            # every run would saturate the buggy failure rate and hide
-            # the other faults. About a fifth of seeds get it.
-            "corruption_enabled": rng.random() < 0.2}
+            "corruption_enabled": rng.random() < params["corruption_p"]
+            and crash_enabled}
 
 
 @dataclass(frozen=True)
@@ -461,7 +578,8 @@ class Cluster:
                  workload: list[Payment] | None = None,
                  faults: dict | None = None,
                  reads: list[ReadRequest] | None = None,
-                 nodes: int = 3, profile: str = "uniform") -> None:
+                 nodes: int = 3, profile: str = "uniform",
+                 intensity: str = "normal") -> None:
         if mode not in ("buggy", "fixed"):
             raise ValueError(f"mode must be 'buggy' or 'fixed', got {mode!r}")
         if payments < 0:
@@ -470,6 +588,10 @@ class Cluster:
         # label the verdict/report carry for where the workload came
         # from, and a typo should fail loudly, not mislabel a run.
         self.profile = validate_profile(profile)
+        # Fault severity; "normal" is the original fault model,
+        # bit-identical for every seed.
+        self.intensity = validate_intensity(intensity)
+        self.fault_params = FAULT_PARAMS[self.intensity]
         # Same parameter name as the SDK's Machine(nodes=...).
         self.node_count = nodes
         self.quorum = quorum_size(nodes)  # validates nodes >= 1
@@ -481,18 +603,47 @@ class Cluster:
                                   "expiry_rejected": 0})
         # Fault timeline: seed-derived, with optional overrides so tests
         # can aim one fault at a time (targeted scenarios).
-        self.faults = {**fault_schedule(seed, nodes), **(faults or {})}
+        self.faults = {**fault_schedule(seed, nodes, intensity),
+                       **(faults or {})}
         if faults and "cut_node" in faults \
                 and "partition_nodes" not in faults:
             # Targeted tests written for 3 nodes override cut_node
             # alone; honour it as the whole minority side.
             self.faults["partition_nodes"] = [faults["cut_node"]]
+        # An override that aims a fault (its node/window) implies the
+        # fault fires, even at an intensity where this seed's enable
+        # roll said no -- targeted tests should not silently no-op.
+        # An explicit *_enabled override always wins.
+        for enabled_key, trigger_keys in (
+                ("partition_enabled",
+                 ("cut_node", "partition_nodes", "partition_start",
+                  "partition_heal")),
+                ("crash_enabled",
+                 ("crash_node", "crash_at", "restart_at")),
+                ("pause_enabled",
+                 ("pause_node", "pause_start", "pause_end"))):
+            if faults and enabled_key not in faults and \
+                    any(key in faults for key in trigger_keys):
+                self.faults[enabled_key] = True
+        if faults and faults.get("corruption_enabled") \
+                and "crash_enabled" not in faults:
+            # Corruption is modelled as "just before the crash";
+            # asking for it asks for the crash too.
+            self.faults["crash_enabled"] = True
         # Skew lists from an override may be shorter than the cluster;
         # pad with 0 (no skew) rather than crash. Exact-length lists
         # (the seed-derived default) pass through unchanged.
         for key in ("clock_skews", "synced_skews"):
             skews = list(self.faults[key])[:nodes]
             self.faults[key] = skews + [0] * (nodes - len(skews))
+        # The quorum expiry interval bound must cover every synced
+        # reading's true offset, or expiry safety is void. Take the
+        # level's bound, widened if an override injected larger
+        # synced skews than the level would.
+        self.synced_skew_bound = max(
+            self.faults.get("synced_skew_bound", SYNCED_SKEW_BOUND_MS),
+            max((abs(s) for s in self.faults["synced_skews"]),
+                default=0))
         for key in ("crash_node", "pause_node", "corruption_node"):
             if not 0 <= self.faults[key] < nodes:
                 raise ValueError(
@@ -572,9 +723,11 @@ class Cluster:
             # payments are fast; a slow tail (retries, congestion) is
             # what crosses the deadline.
             rng = self.engine.rng_for(f"payment:{p.payment_id}:transit")
+            params = self.fault_params
             transit = p.transit_ms if p.transit_ms is not None else (
-                rng.randint(0, 100) if rng.random() < 0.95
-                else rng.randint(100, MAX_TRANSIT_MS + 70))
+                rng.randint(*params["transit_fast"])
+                if rng.random() < params["transit_fast_p"]
+                else rng.randint(*params["transit_tail"]))
             # The client is the sender; invoke time is when they issued
             # the payment, before transit. The response is recorded
             # when the system answers (commit ack / reject / lost).
@@ -689,7 +842,7 @@ class Cluster:
             0, "clock skew offsets",
             lambda: self._announce_skew(skews, sched["synced_skews"]))
         minority = set(sched["partition_nodes"])
-        if minority:
+        if minority and sched.get("partition_enabled", True):
             label = (f"PARTITION node {cut} cut off"
                      if len(minority) == 1 else
                      f"PARTITION nodes {sorted(minority)} cut off "
@@ -700,22 +853,26 @@ class Cluster:
                                  "partition HEALS",
                                  lambda: self._set_partition(None))
         pause_node = sched["pause_node"]
-        self.engine.schedule(
-            sched["pause_start"],
-            f"PAUSE node {pause_node} freezes (long GC pause)",
-            lambda: self._pause(pause_node, sched["pause_end"]))
-        self.engine.schedule(
-            sched["pause_end"], f"node {pause_node} WAKES from pause",
-            lambda: self._wake(pause_node))
+        if sched.get("pause_enabled", True):
+            self.engine.schedule(
+                sched["pause_start"],
+                f"PAUSE node {pause_node} freezes (long GC pause)",
+                lambda: self._pause(pause_node, sched["pause_end"]))
+            self.engine.schedule(
+                sched["pause_end"], f"node {pause_node} WAKES from pause",
+                lambda: self._wake(pause_node))
         if sched["corruption_enabled"]:
             self.engine.schedule(
                 sched["corruption_at"],
                 f"DISK CORRUPTION node {sched['corruption_node']} WAL",
                 lambda: self._corrupt(sched["corruption_node"]))
-        self.engine.schedule(sched["crash_at"], f"crash node {victim}",
-                             lambda: self._crash(victim))
-        self.engine.schedule(sched["restart_at"], f"restart node {victim}",
-                             lambda: self._restart(victim))
+        if sched.get("crash_enabled", True):
+            self.engine.schedule(sched["crash_at"],
+                                 f"crash node {victim}",
+                                 lambda: self._crash(victim))
+            self.engine.schedule(sched["restart_at"],
+                                 f"restart node {victim}",
+                                 lambda: self._restart(victim))
         # Final sync after everything settles (latest arrival ~650ms,
         # queued bursts and replication well before this; fault-window
         # overrides in targeted tests can push it later). A long chain
@@ -940,15 +1097,16 @@ class Cluster:
                          detail="idempotency key")
             return "duplicate ignored (idempotency key)"
         # Expiry from the quorum's time interval, never one clock: each
-        # synced reading is within SYNCED_SKEW_BOUND_MS of true time, so
+        # synced reading is within the level's synced-skew bound of
+        # true time (20ms at normal intensity, wider when brutal), so
         # true time lies in [latest reading - bound,
         # earliest reading + bound]. Commit only if even the latest
         # possible true time is before the deadline; if the interval
         # straddles the deadline, reject safely rather than guess.
         readings = [peer.local_now(self.engine.now, synced=True)
                     for peer in peers]
-        earliest = max(readings) - SYNCED_SKEW_BOUND_MS
-        latest = min(readings) + SYNCED_SKEW_BOUND_MS
+        earliest = max(readings) - self.synced_skew_bound
+        latest = min(readings) + self.synced_skew_bound
         if latest > deadline_ms:
             self.rejected += 1
             self.engine.stats["expiry_rejected"] += 1
@@ -1031,7 +1189,7 @@ class Cluster:
         # (seed, payment_id) alone, so shrinking other payments out of
         # the workload cannot change what happens to this one.
         rng = self.engine.rng_for(f"payment:{pid}")
-        delay = rng.randint(0, 30)
+        delay = rng.randint(*self.fault_params["debit_delay"])
         # The client is answered when the debit lands (settlement
         # confirmation), not at approval -- so the history ack below
         # is recorded in _buggy_apply, with the seq assigned there.
@@ -1041,7 +1199,7 @@ class Cluster:
                                       truly_expired, hist),
         )
         # The network may also deliver this payment a second time.
-        if rng.random() < 0.01:
+        if rng.random() < self.fault_params["duplicate_p"]:
             self.features.add("duplicate-delivered")
             self.engine.stats["duplicated"] += 1
             self.engine.after(
@@ -1105,11 +1263,11 @@ class Cluster:
             # Fault override for targeted tests: drop every replication
             # message, so replicas stay stale until final sync.
             if self.faults.get("replication_drop_all") or \
-                    rng.random() < 0.25:
+                    rng.random() < self.fault_params["replication_drop_p"]:
                 self.features.add("replication-dropped")
                 self.engine.stats["dropped"] += 1
                 continue
-            delay = rng.randint(0, 40)
+            delay = rng.randint(*self.fault_params["replication_delay"])
             self.engine.after(
                 delay, f"replicate {pid} -> node {peer.node_id}",
                 lambda peer=peer, entry=entry: self._replicate(peer, entry),
@@ -1237,6 +1395,7 @@ class Cluster:
             "nodes": self.node_count,
             "quorum": self.quorum,
             "profile": self.profile,
+            "intensity": self.intensity,
             "ok": not problems,
             "problems": problems,
             "history_problems": history_problems,
@@ -1252,6 +1411,12 @@ class Cluster:
             "features": sorted(self.features),
             "faults": {
                 "partition_nodes": self.faults["partition_nodes"],
+                "partition_enabled":
+                    self.faults.get("partition_enabled", True),
+                "crash_enabled": self.faults.get("crash_enabled", True),
+                "pause_enabled": self.faults.get("pause_enabled", True),
+                "corruption_enabled":
+                    self.faults.get("corruption_enabled", False),
                 "clock_skews": self.faults["clock_skews"],
                 "pause_node": self.faults["pause_node"],
                 "pause_window": [self.faults["pause_start"],
