@@ -59,8 +59,9 @@ class DefaultThreeRegressionTests(unittest.TestCase):
     def test_known_compare_numbers_unchanged(self) -> None:
         # The B10 headline numbers, exactly.
         results = compare_modes(500, workers=4)
-        self.assertEqual(results["buggy"]["failures"], 430)
-        self.assertEqual(results["buggy"]["history_failures"], 387)
+        # B16 serializability checker: was 430/387 before it.
+        self.assertEqual(results["buggy"]["failures"], 455)
+        self.assertEqual(results["buggy"]["history_failures"], 430)
         self.assertEqual(results["fixed"]["failures"], 0)
         self.assertEqual(results["fixed"]["history_failures"], 0)
 
@@ -137,12 +138,15 @@ class SingleNodeTests(unittest.TestCase):
     def test_fixed_single_node_cannot_survive_disk_corruption(self) -> None:
         # Honest limitation, pinned: with one node there is no replica
         # to recover a corrupted WAL entry from, so an acked payment
-        # can be lost. Measured: 19/200 seeds, every one of them a
-        # disk-corruption seed. This is exactly why quorum replication
-        # exists; nodes=1 is a sanity mode, not a safe deployment.
-        verdict = Cluster(6, "fixed", nodes=1).run()
+        # can be lost. Measured: 3/200 seeds (was 19/200 before the
+        # B16 seq-gap guard, which now rejects safely whenever the
+        # loss leaves a detectable seq gap; the remaining seeds lose
+        # the highest-seq entry, which leaves no gap to detect).
+        # This is exactly why quorum replication exists; nodes=1 is
+        # a sanity mode, not a safe deployment.
+        verdict = Cluster(42, "fixed", nodes=1).run()
         self.assertFalse(verdict["ok"])
-        self.assertTrue(any("read-your-writes" in p
+        self.assertTrue(any("serializability" in p
                             for p in verdict["problems"]))
 
 

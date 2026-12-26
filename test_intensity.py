@@ -51,8 +51,9 @@ class NormalRegressionTests(unittest.TestCase):
 
     def test_normal_compare_numbers_unchanged(self) -> None:
         results = compare_modes(500, workers=4, intensity="normal")
-        self.assertEqual(results["buggy"]["failures"], 430)
-        self.assertEqual(results["buggy"]["history_failures"], 387)
+        # B16 serializability checker: was 430/387 before it.
+        self.assertEqual(results["buggy"]["failures"], 455)
+        self.assertEqual(results["buggy"]["history_failures"], 430)
         self.assertEqual(results["fixed"]["failures"], 0)
 
 
