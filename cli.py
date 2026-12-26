@@ -12,6 +12,8 @@ Examples:
   python3 cli.py hunt   --mode buggy --budget 200 --compare
   python3 cli.py breakdown --mode buggy --seeds 2000 --workers 4
   python3 cli.py compare --seeds 500 --nodes 5   (also 7; quorum=majority)
+  python3 cli.py run    --mode buggy --seed 0 --html report.html
+  python3 cli.py shrink --mode buggy --seed 2 --html report.html
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from cluster import FEATURES, Cluster
 from history import format_history
 from hunt import blind_search, hunt
 from parallel import bench, compare_modes, evaluate_seeds
+from report import write_report
 from results import breakdown, format_breakdown
 from shrink import shrink
 
@@ -47,6 +50,20 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def _write_html(path: str, cluster: Cluster, verdict: dict,
+                note: str | None = None) -> bool:
+    """Write the HTML report; an unwritable path is a clean error
+    (exit 2 at the call site), never a traceback."""
+    try:
+        write_report(path, cluster, verdict, note=note)
+    except OSError as exc:
+        print(f"error: cannot write HTML report to {path!r}: {exc}",
+              file=sys.stderr)
+        return False
+    print(f"html report written to {path}", file=sys.stderr)
+    return True
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     cluster = Cluster(args.seed, args.mode, payments=args.payments,
                       nodes=args.nodes)
@@ -65,11 +82,20 @@ def cmd_run(args: argparse.Namespace) -> int:
             print("history checker: clean -- every ack and read was true")
     print(json.dumps(verdict, indent=2))
     if args.report:
-        with open(args.report, "w", encoding="utf-8") as fh:
-            json.dump({"verdict": verdict, "trace": cluster.engine.trace,
-                       "history": [asdict(e) for e in cluster.history]},
-                      fh, indent=2)
+        try:
+            with open(args.report, "w", encoding="utf-8") as fh:
+                json.dump({"verdict": verdict,
+                           "trace": cluster.engine.trace,
+                           "history": [asdict(e)
+                                       for e in cluster.history]},
+                          fh, indent=2)
+        except OSError as exc:
+            print(f"error: cannot write JSON report to "
+                  f"{args.report!r}: {exc}", file=sys.stderr)
+            return 2
         print(f"report written to {args.report}", file=sys.stderr)
+    if args.html and not _write_html(args.html, cluster, verdict):
+        return 2
     return 0 if verdict["ok"] else 1
 
 
@@ -173,16 +199,30 @@ def cmd_shrink(args: argparse.Namespace) -> int:
     print(f"original workload: {result['original_size']} payments")
     if verdict["ok"]:
         print("no rule broken -- nothing to shrink")
-        return 0
-    print(f"shrunk workload:   {result['shrunk_size']} payments "
-          f"({result['runs']} replay runs)")
-    print("remaining payments:")
-    for p in result["workload"]:
-        print(f"  t={p.at_ms:>3}ms  {p.payment_id:<8} "
-              f"{p.sender}->{p.receiver} {p.amount} via node {p.node_id}")
-    print("broken rule(s):")
-    for problem in verdict["problems"]:
-        print(f"  {problem}")
+        note = ("Original workload: no rule broken, nothing to shrink.")
+    else:
+        print(f"shrunk workload:   {result['shrunk_size']} payments "
+              f"({result['runs']} replay runs)")
+        print("remaining payments:")
+        for p in result["workload"]:
+            print(f"  t={p.at_ms:>3}ms  {p.payment_id:<8} "
+                  f"{p.sender}->{p.receiver} {p.amount} "
+                  f"via node {p.node_id}")
+        print("broken rule(s):")
+        for problem in verdict["problems"]:
+            print(f"  {problem}")
+        note = (f"Shrunk workload: {result['shrunk_size']} of "
+                f"{result['original_size']} payments "
+                f"({result['runs']} replay runs). Removing any one "
+                f"remaining payment makes the failure disappear.")
+    if args.html:
+        # Re-run the (possibly shrunk) workload to get the cluster
+        # state behind the verdict; determinism makes it identical.
+        cluster = Cluster(args.seed, args.mode,
+                          workload=result["workload"], nodes=args.nodes)
+        html_verdict = cluster.run()
+        if not _write_html(args.html, cluster, html_verdict, note=note):
+            return 2
     return 0
 
 
@@ -241,6 +281,11 @@ def main() -> int:
     p.add_argument("--history", action="store_true",
                    help="print client-visible history + checker result")
     p.add_argument("--report", help="write JSON report with full trace")
+    p.add_argument("--html", metavar="PATH",
+                   help="write a standalone HTML report of this run "
+                        "(verdict, problems, fault timeline, balances, "
+                        "client history, coverage; no JS, no external "
+                        "assets)")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("search", help="search seeds for a broken rule")
@@ -260,6 +305,9 @@ def main() -> int:
     p = sub.add_parser("shrink", help="minimize a failing workload")
     common(p)
     p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--html", metavar="PATH",
+                   help="write a standalone HTML report of the shrunk "
+                        "run (same format as run --html)")
     p.set_defaults(fn=cmd_shrink)
 
     p = sub.add_parser("hunt", help="coverage-guided seed/workload search")
