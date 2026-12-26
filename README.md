@@ -84,11 +84,15 @@ Same workload, same faults, two implementations:
   checksum verified on restart -- corrupted entries are quarantined
   and recovered from peers.
 
-Measured on this machine (500 seeds, 40 payments each):
+Measured on this machine (40 payments each; full tables, failure-kind
+breakdown, hunt-vs-blind at budget 1000, and what the numbers do and
+do not prove are in [RESULTS.md](RESULTS.md)):
 
 ```
-buggy: 430/500 seeds broke a rule (history violations: 387/500)
-fixed:   0/500 seeds broke a rule (history violations: 0/500)
+500 seeds:   buggy 430/500 broke a rule (history violations: 387/500)
+             fixed   0/500
+2000 seeds:  buggy 1768/2000 broke a rule (88.4%, history: 1593/2000)
+             fixed    0/2000
 ```
 
 History violations are most of the buggy total: a system that acks a
@@ -228,6 +232,7 @@ python3 cli.py bench   --seeds 150          # seeds/sec vs worker count
 python3 cli.py replay  --mode buggy --seed 2   # exact trace, twice
 python3 cli.py shrink  --mode buggy --seed 2   # 40 payments -> smallest case
 python3 cli.py hunt    --mode buggy --budget 200 --compare
+python3 cli.py breakdown --mode buggy --seeds 2000 --workers 4  # which rules break
 python3 cli.py run     --mode fixed --seed 42 --payments 60 --report report.json
 python3 cli.py run     --mode buggy --seed 0 --history   # what the customer saw
 python3 demo.py                              # the original 1-node example
@@ -248,7 +253,8 @@ self-payment) are rejected before they reach the ledger in both modes.
 
 1. `engine.py` -- deterministic scheduler, virtual time, trace hash.
 2. `cluster.py` -- 3-node ledger, quorum vs buggy mode, faults, WAL recovery.
-3. `cli.py` -- search / run / replay / compare / shrink / hunt / bench,
+3. `cli.py` -- search / run / replay / compare / shrink / hunt / bench /
+   breakdown,
    JSON reports.
 4. `parallel.py` -- multiprocessing seed evaluation, deterministic
    aggregation, benchmark.
@@ -267,7 +273,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    single-node example: Ram has 1000, two payments of 700, balance -400.
 10. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
    `test_hunt.py`, `test_faults.py`, `test_history.py`,
-   `test_parallel.py`, `test_sdk.py`, `test_hardening.py` -- 90 tests,
+   `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
+   `test_results.py` -- 98 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -286,6 +293,11 @@ self-payment) are rejected before they reach the ledger in both modes.
     DST. `CONTRIBUTING.md` -- setup, tests, determinism rules,
     checklists for adding a fault/feature/invariant.
     `CHANGELOG.md` -- release history with measured numbers.
+    `RESULTS.md` -- the 2000-seed measured run: compare table,
+    failure-kind breakdown, hunt vs blind at budget 1000, and an
+    honest reading of what fixed 0/2000 does and does not prove.
+    `results.py` -- the breakdown aggregation behind it
+    (`cli.py breakdown`).
 
 ## Why this matters
 
