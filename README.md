@@ -40,6 +40,10 @@ can be **replayed exactly**, event by event.
   stale replica; fixed reads are quorum reads with WAL catch-up.
 - A **CLI** (`cli.py`) to search seeds, replay a failure, write a JSON
   report with the full trace, and compare buggy vs fixed.
+- **Parallel seed search** (`parallel.py`): seeds are independent
+  worlds, so `compare`/`search` evaluate seed ranges across worker
+  processes with deterministic aggregation -- identical counts and the
+  same first failing seed for any worker count, proven by tests.
 - A **trace shrinker** (`shrink.py`): delta-debugging minimization that
   reduces a failing 40-payment workload to the smallest reproducing
   case (seed 2 shrinks 40 -> 3 payments). This works because every
@@ -108,18 +112,45 @@ the ceiling, so failure count no longer discriminates -- coverage
 does. In fixed mode the hunt found 0 failures in 200 runs at 35/55
 feature coverage.
 
+## Speed
+
+Measured with `python3 cli.py bench --seeds 150` (150 seeds per mode,
+40 payments per run, pool startup included), median of 3 runs on the
+build VM (4 vCPUs, shared/throttled -- numbers vary run to run):
+
+```
+workers  seeds/sec  events/sec  speedup
+      1       58        6000    1.00x
+      2       73        7600    1.17x
+      4       77        8000    1.39x
+```
+
+Honest reading: this VM's CPUs are shared, so parallel speedup here
+is well below the worker count (observed 1.0x-1.6x across runs); the
+parallel code itself adds no synchronization -- seeds are independent
+-- so dedicated cores should scale much closer to linear. That last
+part is an expectation, not a measurement. One optimization is
+measured: gossip used to recompute every WAL entry's sha256 checksum
+on every round (1.28M calls per 400 runs in the profile); memoizing
+the verdict per entry, keyed by the checksummed fields so disk
+corruption still invalidates it, took sequential throughput from
+~29 to ~45 seeds/sec (buggy) and ~41 to ~61 (fixed) with verdicts,
+features, and trace hashes bit-identical over 200 seeds per mode.
+
 ## Run it
 
 ```bash
-python3 cli.py compare --seeds 500          # buggy vs fixed
-python3 cli.py search  --mode buggy --seeds 200
+python3 cli.py compare --seeds 500          # buggy vs fixed (parallel)
+python3 cli.py compare --seeds 2000 --workers 4
+python3 cli.py search  --mode buggy --seeds 500 --workers 4
+python3 cli.py bench   --seeds 150          # seeds/sec vs worker count
 python3 cli.py replay  --mode buggy --seed 2   # exact trace, twice
 python3 cli.py shrink  --mode buggy --seed 2   # 40 payments -> smallest case
 python3 cli.py hunt    --mode buggy --budget 200 --compare
 python3 cli.py run     --mode fixed --seed 42 --payments 60 --report report.json
 python3 cli.py run     --mode buggy --seed 0 --history   # what the customer saw
 python3 demo.py                              # the original 1-node example
-python3 -m unittest test_time_machine test_cluster test_shrink test_hunt test_faults test_history -v
+python3 -m unittest test_time_machine test_cluster test_shrink test_hunt test_faults test_history test_parallel -v
 ```
 
 No dependencies. Python 3.10+.
@@ -128,21 +159,26 @@ No dependencies. Python 3.10+.
 
 1. `engine.py` -- deterministic scheduler, virtual time, trace hash.
 2. `cluster.py` -- 3-node ledger, quorum vs buggy mode, faults, WAL recovery.
-3. `cli.py` -- search / run / replay / compare / shrink / hunt, JSON reports.
-4. `shrink.py` -- delta-debugging workload minimization.
-5. `hunt.py` -- coverage-guided corpus + workload mutations.
-6. `history.py` -- client-visible history recording + checker
+3. `cli.py` -- search / run / replay / compare / shrink / hunt / bench,
+   JSON reports.
+4. `parallel.py` -- multiprocessing seed evaluation, deterministic
+   aggregation, benchmark.
+5. `shrink.py` -- delta-debugging workload minimization.
+6. `hunt.py` -- coverage-guided corpus + workload mutations.
+7. `history.py` -- client-visible history recording + checker
    (read-your-writes, monotonic reads, phantom commits, ack honesty,
    read consistency).
-7. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
+8. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
    single-node example: Ram has 1000, two payments of 700, balance -400.
-8. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
-   `test_hunt.py`, `test_faults.py`, `test_history.py` -- 51 tests,
+9. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
+   `test_hunt.py`, `test_faults.py`, `test_history.py`,
+   `test_parallel.py` -- 57 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
    accepted under clock skew, pause-burst overdraft, corrupted WAL
-   replayed vs checksum-detected and recovered), and a targeted
+   replayed vs checksum-detected and recovered), parallel results
+   matching sequential exactly, and a targeted
    stale-read scenario (buggy breaks read-your-writes and monotonic
    reads, fixed quorum read does not).
 
