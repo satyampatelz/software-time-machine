@@ -16,23 +16,26 @@ from __future__ import annotations
 from cluster import Cluster, Payment, generate_workload
 
 
-def _breaks(seed: int, mode: str, workload: list[Payment]) -> dict:
-    return Cluster(seed, mode, workload=workload).run()
+def _breaks(seed: int, mode: str, workload: list[Payment],
+            nodes: int = 3) -> dict:
+    return Cluster(seed, mode, workload=workload, nodes=nodes).run()
 
 
 def shrink(seed: int, mode: str, payments: int = 40,
-           workload: list[Payment] | None = None) -> dict:
+           workload: list[Payment] | None = None,
+           nodes: int = 3) -> dict:
     """Minimize a failing workload. Returns a report dict.
 
     If the original run breaks no rule there is nothing to shrink: the
     workload is returned unchanged with ``shrunk=False``.
     """
     original = (list(workload) if workload is not None
-                else generate_workload(seed, payments))
-    verdict = _breaks(seed, mode, original)
+                else generate_workload(seed, payments, nodes=nodes))
+    verdict = _breaks(seed, mode, original, nodes)
     result = {
         "mode": mode,
         "seed": seed,
+        "nodes": nodes,
         "original_size": len(original),
         "shrunk_size": len(original),
         "workload": original,
@@ -49,7 +52,7 @@ def shrink(seed: int, mode: str, payments: int = 40,
     def still_breaks(candidate: list[Payment]) -> bool:
         nonlocal runs
         runs += 1
-        return not _breaks(seed, mode, candidate)["ok"]
+        return not _breaks(seed, mode, candidate, nodes)["ok"]
 
     # Delta debugging: try removing chunks, doubling granularity when
     # no chunk removal works, until chunks are single payments.
@@ -83,7 +86,7 @@ def shrink(seed: int, mode: str, payments: int = 40,
         else:
             i += 1
 
-    final_verdict = _breaks(seed, mode, current)
+    final_verdict = _breaks(seed, mode, current, nodes)
     result.update({
         "shrunk_size": len(current),
         "workload": current,

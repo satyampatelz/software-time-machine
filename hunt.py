@@ -44,11 +44,13 @@ class CorpusEntry:
     new_features: int  # features this entry was first to discover
 
 
-def evaluate(genome: Genome, mode: str) -> dict:
-    return Cluster(genome.seed, mode, workload=list(genome.workload)).run()
+def evaluate(genome: Genome, mode: str, nodes: int = 3) -> dict:
+    return Cluster(genome.seed, mode, workload=list(genome.workload),
+                   nodes=nodes).run()
 
 
-def blind_search(mode: str, budget: int, payments: int = 40) -> dict:
+def blind_search(mode: str, budget: int, payments: int = 40,
+                 nodes: int = 3) -> dict:
     if budget < 0:
         raise ValueError(f"budget must be >= 0, got {budget}")
     """Baseline: sequential seeds, standard workload, no guidance."""
@@ -56,12 +58,13 @@ def blind_search(mode: str, budget: int, payments: int = 40) -> dict:
     failures = []
     history = []
     for seed in range(budget):
-        verdict = Cluster(seed, mode, payments=payments).run()
+        verdict = Cluster(seed, mode, payments=payments, nodes=nodes).run()
         coverage.update(verdict["features"])
         history.append(len(coverage))
         if not verdict["ok"]:
             failures.append({"seed": seed, "problem": verdict["problems"][0]})
-    return {"mode": mode, "budget": budget, "seeds_tried": budget,
+    return {"mode": mode, "budget": budget, "nodes": nodes,
+            "seeds_tried": budget,
             "failures": failures, "features": sorted(coverage),
             "coverage_history": history, "corpus_size": 0}
 
@@ -70,8 +73,8 @@ def blind_search(mode: str, budget: int, payments: int = 40) -> dict:
 # Each takes (rng, genome, corpus) and returns a new genome. Operators
 # read the genome's fault timeline and aim payments at its windows.
 
-def _retime_into_partition(rng, genome, corpus):
-    sched = fault_schedule(genome.seed)
+def _retime_into_partition(rng, genome, corpus, nodes: int = 3):
+    sched = fault_schedule(genome.seed, nodes)
     work = list(genome.workload)
     for _ in range(rng.randint(1, 4)):
         i = rng.randrange(len(work))
@@ -80,13 +83,15 @@ def _retime_into_partition(rng, genome, corpus):
             at_ms=rng.randint(sched["partition_start"],
                               sched["partition_heal"]),
             node_id=sched["cut_node"] if rng.random() < 0.7
-            else rng.choice([n for n in range(3) if n != sched["cut_node"]]),
+            else rng.choice([n for n in range(nodes)
+                             if n not in sched["partition_nodes"]]
+                            or [sched["cut_node"]]),
         )
     return Genome(genome.seed, tuple(work), "retime-into-partition")
 
 
-def _retime_into_crash(rng, genome, corpus):
-    sched = fault_schedule(genome.seed)
+def _retime_into_crash(rng, genome, corpus, nodes: int = 3):
+    sched = fault_schedule(genome.seed, nodes)
     work = list(genome.workload)
     for _ in range(rng.randint(1, 4)):
         i = rng.randrange(len(work))
@@ -98,17 +103,17 @@ def _retime_into_crash(rng, genome, corpus):
     return Genome(genome.seed, tuple(work), "retime-into-crash")
 
 
-def _duplicate_payment(rng, genome, corpus):
+def _duplicate_payment(rng, genome, corpus, nodes: int = 3):
     """Client retry: same payment_id delivered again a few ms later."""
     work = list(genome.workload)
     for _ in range(rng.randint(1, 3)):
         p = rng.choice(work)
         work.append(replace(p, at_ms=p.at_ms + rng.randint(1, 30),
-                            node_id=rng.randrange(3)))
+                            node_id=rng.randrange(nodes)))
     return Genome(genome.seed, tuple(work), "duplicate-payment")
 
 
-def _same_sender_burst(rng, genome, corpus):
+def _same_sender_burst(rng, genome, corpus, nodes: int = 3):
     """Many big payments from one sender at once, via different nodes:
     the double-spend shape. Aims at insufficient-fund / negative."""
     sender = rng.choice(ACCOUNTS)
@@ -119,11 +124,11 @@ def _same_sender_burst(rng, genome, corpus):
         i = rng.randrange(len(work))
         work[i] = replace(work[i], sender=sender, receiver=receiver,
                           amount=rng.choice([700, 1500, 2500]),
-                          node_id=k % 3, at_ms=at + rng.randint(0, 20))
+                          node_id=k % nodes, at_ms=at + rng.randint(0, 20))
     return Genome(genome.seed, tuple(work), "same-sender-burst")
 
 
-def _raise_amounts(rng, genome, corpus):
+def _raise_amounts(rng, genome, corpus, nodes: int = 3):
     work = list(genome.workload)
     for _ in range(rng.randint(2, 6)):
         i = rng.randrange(len(work))
@@ -131,22 +136,22 @@ def _raise_amounts(rng, genome, corpus):
     return Genome(genome.seed, tuple(work), "raise-amounts")
 
 
-def _empty_wal_restart(rng, genome, corpus):
+def _empty_wal_restart(rng, genome, corpus, nodes: int = 3):
     """Push every payment after the restart: the crashed node comes
     back with an empty WAL (a coverage corner standard runs miss)."""
-    sched = fault_schedule(genome.seed)
+    sched = fault_schedule(genome.seed, nodes)
     work = [replace(p, at_ms=sched["restart_at"] + 10 + (p.at_ms % 200))
             for p in genome.workload]
     return Genome(genome.seed, tuple(work), "empty-wal-restart")
 
 
-def _new_fault_seed(rng, genome, corpus):
+def _new_fault_seed(rng, genome, corpus, nodes: int = 3):
     """Same workload, new fault timeline."""
     return Genome(rng.randrange(1_000_000), genome.workload,
                   "new-fault-seed")
 
 
-def _splice(rng, genome, corpus):
+def _splice(rng, genome, corpus, nodes: int = 3):
     """Half this workload, half another corpus entry's."""
     other = rng.choice(corpus).genome
     cut = len(genome.workload) // 2
@@ -154,8 +159,8 @@ def _splice(rng, genome, corpus):
     return Genome(genome.seed, tuple(work), "splice")
 
 
-def _add_partition_payment(rng, genome, corpus):
-    sched = fault_schedule(genome.seed)
+def _add_partition_payment(rng, genome, corpus, nodes: int = 3):
+    sched = fault_schedule(genome.seed, nodes)
     sender, receiver = rng.sample(ACCOUNTS, 2)
     extra = Payment(
         payment_id=f"hunt-{rng.randrange(1_000_000)}",
@@ -176,7 +181,7 @@ OPERATORS = [
 
 
 def hunt(mode: str, budget: int, payments: int = 40,
-         hunt_seed: int = 0) -> dict:
+         hunt_seed: int = 0, nodes: int = 3) -> dict:
     """Coverage-guided search. Deterministic given ``hunt_seed``.
 
     Budget is counted in cluster runs, exactly like blind_search, so
@@ -194,7 +199,7 @@ def hunt(mode: str, budget: int, payments: int = 40,
 
     def run_genome(genome: Genome) -> None:
         nonlocal tried
-        verdict = evaluate(genome, mode)
+        verdict = evaluate(genome, mode, nodes=nodes)
         tried += 1
         features = frozenset(verdict["features"])
         new = features - coverage
@@ -220,21 +225,21 @@ def hunt(mode: str, budget: int, payments: int = 40,
     initial = min(budget, max(10, budget // 8))
     for _ in range(initial):
         seed = rng.randrange(1_000_000)
-        run_genome(Genome(seed, tuple(generate_workload(seed, payments))))
+        run_genome(Genome(seed, tuple(generate_workload(seed, payments, nodes=nodes))))
 
     # Phase 2: mutate corpus entries, favouring ones that found new
     # coverage or failures.
     while tried < budget:
         if not corpus:  # cannot happen (first run always adds), be safe
             seed = rng.randrange(1_000_000)
-            run_genome(Genome(seed, tuple(generate_workload(seed, payments))))
+            run_genome(Genome(seed, tuple(generate_workload(seed, payments, nodes=nodes))))
             continue
         weights = [1 + 3 * e.new_features + (2 if e.failed else 0)
                    for e in corpus]
         parent = rng.choices(corpus, weights=weights)[0]
         child = parent.genome
         for _ in range(1 if rng.random() < 0.75 else 2):
-            child = rng.choice(OPERATORS)(rng, child, corpus)
+            child = rng.choice(OPERATORS)(rng, child, corpus, nodes)
         # Keep workloads bounded so a run stays comparable in cost.
         if len(child.workload) > payments + 15:
             child = Genome(child.seed, child.workload[:payments + 15],
@@ -243,6 +248,7 @@ def hunt(mode: str, budget: int, payments: int = 40,
 
     return {
         "mode": mode, "budget": budget, "hunt_seed": hunt_seed,
+        "nodes": nodes,
         "seeds_tried": tried,
         "failures": failures,
         "features": sorted(coverage),
