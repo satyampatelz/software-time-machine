@@ -15,7 +15,10 @@ import argparse
 import json
 import sys
 
+from dataclasses import asdict
+
 from cluster import FEATURES, Cluster
+from history import format_history
 from hunt import blind_search, hunt
 from shrink import shrink
 
@@ -25,10 +28,21 @@ def cmd_run(args: argparse.Namespace) -> int:
     verdict = cluster.run()
     if args.trace:
         print("\n".join(cluster.engine.trace))
+    if args.history:
+        print("client history (what the customer saw):")
+        print(format_history(cluster.history))
+        if verdict["history_problems"]:
+            print(f"history checker: {len(verdict['history_problems'])} "
+                  f"violation(s)")
+            for problem in verdict["history_problems"]:
+                print(f"  {problem}")
+        else:
+            print("history checker: clean -- every ack and read was true")
     print(json.dumps(verdict, indent=2))
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fh:
-            json.dump({"verdict": verdict, "trace": cluster.engine.trace},
+            json.dump({"verdict": verdict, "trace": cluster.engine.trace,
+                       "history": [asdict(e) for e in cluster.history]},
                       fh, indent=2)
         print(f"report written to {args.report}", file=sys.stderr)
     return 0 if verdict["ok"] else 1
@@ -36,14 +50,20 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_search(args: argparse.Namespace) -> int:
     failures = []
+    history_failures = 0
+    searched = 0
     for seed in range(args.seeds):
         verdict = Cluster(seed, args.mode, payments=args.payments).run()
+        searched += 1
+        if verdict["history_problems"]:
+            history_failures += 1
         if not verdict["ok"]:
             failures.append(verdict)
             if len(failures) >= args.show:
                 break
-    print(f"mode={args.mode} searched seeds 0..{args.seeds - 1}, "
-          f"failures shown: {len(failures)}")
+    print(f"mode={args.mode} searched {searched} seeds "
+          f"(0..{searched - 1}), failures shown: {len(failures)} "
+          f"(history violations in {history_failures} of them)")
     for verdict in failures:
         print(f"  seed {verdict['seed']}: {verdict['problems'][0]}")
         print(f"    replay: python3 cli.py replay --mode {args.mode} "
@@ -68,14 +88,18 @@ def cmd_replay(args: argparse.Namespace) -> int:
 def cmd_compare(args: argparse.Namespace) -> int:
     for mode in ("buggy", "fixed"):
         bad = 0
+        history_bad = 0
         first = None
         for seed in range(args.seeds):
             verdict = Cluster(seed, mode, payments=args.payments).run()
+            if verdict["history_problems"]:
+                history_bad += 1
             if not verdict["ok"]:
                 bad += 1
                 if first is None:
                     first = verdict["seed"]
-        print(f"{mode:>5}: {bad}/{args.seeds} seeds broke a rule"
+        print(f"{mode:>5}: {bad}/{args.seeds} seeds broke a rule "
+              f"(history violations: {history_bad}/{args.seeds})"
               + (f" (first: seed {first})" if first is not None else ""))
     return 0
 
@@ -139,6 +163,8 @@ def main() -> int:
     common(p)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--trace", action="store_true")
+    p.add_argument("--history", action="store_true",
+                   help="print client-visible history + checker result")
     p.add_argument("--report", help="write JSON report with full trace")
     p.set_defaults(fn=cmd_run)
 
