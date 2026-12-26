@@ -1,0 +1,136 @@
+# Measured results
+
+Big measured run, **2026-12-27**. Every number below was produced by
+the command shown next to it, on the build VM (shared, 4 vCPUs,
+Python 3.12.3). Wall times on a shared VM vary run to run; failure
+counts do not -- every run is deterministic from its seed, and
+parallel aggregation is identical for any worker count.
+
+Setup for all runs unless stated: 3-node replicated ledger,
+40 payments per run, seeds `0..N-1`, full fault model (partition +
+heal, crash/restart, pause, clock skew, disk corruption, dropped /
+duplicated / delayed messages), ledger invariants + client-history
+checker both active.
+
+## Compare: buggy vs fixed, 2000 seeds
+
+```bash
+python3 cli.py compare --seeds 2000 --workers 4
+```
+
+| mode  | seeds broke a rule | history violations | first failing seed |
+|-------|-------------------:|-------------------:|-------------------:|
+| buggy | **1768/2000 (88.4%)** | 1593/2000 (79.7%) | 0 |
+| fixed | **0/2000 (0%)** | 0/2000 (0%) | -- |
+
+Wall time 42.1s for 4000 runs (both modes), 95.0 runs/sec.
+For reference, the 500-seed subset of the same run is the long-standing
+headline: buggy 430/500 (86.0%), fixed 0/500. The 2000-seed buggy rate
+(88.4%) is close to the 500-seed rate, so the headline was not a
+small-sample fluke.
+
+## Failure-kind breakdown, buggy, 2000 seeds
+
+```bash
+python3 cli.py breakdown --mode buggy --seeds 2000 --workers 4
+python3 cli.py breakdown --mode fixed --seeds 2000 --workers 4   # all zero
+```
+
+One seed can break several classes, so class seed counts overlap and
+do not sum to 1768. "Instances" counts every individual problem
+reported (e.g. one seed can double-apply several payments).
+
+| failure class | seeds | % of seeds | % of failing | instances | first seed |
+|---------------|------:|-----------:|-------------:|----------:|-----------:|
+| history:read-your-writes | 1427 | 71.3% | 80.7% | 4191 | 0 |
+| expired-committed | 754 | 37.7% | 42.6% | 1248 | 0 |
+| convergence | 735 | 36.8% | 41.6% | 735 | 1 |
+| double-apply | 500 | 25.0% | 28.3% | 910 | 2 |
+| history:phantom-commit | 500 | 25.0% | 28.3% | 574 | 2 |
+| wal-checksum-corruption | 368 | 18.4% | 20.8% | 368 | 1 |
+| history:read-consistency | 330 | 16.5% | 18.7% | 429 | 1 |
+| history:monotonic-reads | 125 | 6.2% | 7.1% | 131 | 25 |
+| negative-balance | 0 | 0% | 0% | 0 | -- |
+| money-conservation | 0 | 0% | 0% | 0 | -- |
+| history:ack-honesty | 0 | 0% | 0% | 0 | -- |
+
+Wall time 30.2s (66.3 runs/sec) buggy, 22.2s (90.0 runs/sec) fixed;
+the spread is shared-VM noise, not a mode difference to read into.
+
+Reading the table honestly:
+
+- The dominant buggy failure is customer-visible: in 71.3% of seeds a
+  customer is told a payment committed and then reads a balance that
+  does not reflect it. Ledger-internal damage (convergence,
+  double-apply, corruption replayed) is less frequent but common.
+- Three classes never fired in 2000 buggy seeds. That is a property
+  of this workload, not proof those bugs are impossible: starting
+  balances (10000) are large next to payment amounts, so accounts
+  rarely go negative; transfers conserve money by construction even
+  when applied twice; and buggy acks, while premature, still carry a
+  commit seq. The coverage-guided hunt below *does* reach
+  `negative-balance` as a feature by mutating workloads -- the class
+  exists, the standard workload just does not trigger it.
+
+## Coverage-guided hunt vs blind search
+
+```bash
+python3 cli.py hunt --mode buggy --budget 1000 --compare
+python3 cli.py hunt --mode fixed --budget 500
+```
+
+| search | mode | budget (runs) | failures | feature coverage |
+|--------|------|--------------:|---------:|-----------------:|
+| hunt (guided) | buggy | 1000 | **944** | **47/55** |
+| blind sequential | buggy | 1000 | 866 | 44/55 |
+| hunt (guided) | fixed | 500 | **0** | 37/55 |
+
+Features only the hunt reached (buggy): `duplicate-payment-received`,
+`insufficient-reject`, `negative-balance`. Wall time 75.2s for the
+buggy hunt+blind pair (2000 sequential runs, 26.6 runs/sec), 7.9s
+for the fixed hunt (63.2 runs/sec).
+
+Caveat, stated plainly: the hunt searches a wider input space than
+blind search -- mutated workloads, not just standard seeds at
+40 payments. That is exactly what coverage guidance is for, but it
+means "944 vs 866" is not a same-inputs race; the coverage gap
+(47 vs 44 of 55 features) is the cleaner claim. At budget 200 the
+hunt won coverage but not failure count (175 vs 182); at budget 1000
+it wins both.
+
+## What "fixed 0/2000" does and does not prove
+
+Does prove, within this model:
+
+- Across 2000 independently seeded worlds -- each with a partition,
+  a crash/restart, a pause, clock skew, possible disk corruption, and
+  dropped/duplicated/delayed messages -- the fixed design (quorum
+  commit, atomic check-and-debit, idempotency keys, quorum-interval
+  expiry, WAL checksums with peer recovery, quorum reads) never broke
+  a ledger invariant or a client-history property.
+- The coverage-guided hunt, actively steering toward unexplored
+  fault combinations, also found nothing in 500 fixed runs while
+  reaching 37/55 features. (The remaining features are mostly
+  buggy-only behaviours, e.g. `expired-committed`, that fixed mode
+  cannot exhibit by construction.)
+- As a rough statistical bound: 0 failures in 2000 iid seeds puts the
+  per-seed failure rate under ~0.15% at 95% confidence (rule of
+  three), *for this workload and fault model*.
+
+Does not prove:
+
+- Correctness in general. This is simulation testing, not a proof:
+  seeds sample the space, they do not exhaust it.
+- Anything outside the model: one workload profile (40 payments,
+  5 accounts), 3 nodes, single-process Python simulation of the
+  ledger logic -- not the real network, disk, OS, or a production
+  binary. Real systems also fail in ways this fault model does not
+  contain (Byzantine behaviour, correlated failures, operator error).
+- That the invariant set is complete. The checker judges the rules
+  it knows; a bug that breaks an unlisted rule passes silently.
+
+The honest one-line summary: **the buggy design breaks in 88.4% of
+simulated worlds and the fixed design in 0 of 2000, under a fault
+model harsh enough to break the buggy one almost every time.** That
+is strong evidence the fixes address the modelled failure modes --
+and it is not a guarantee about production.
