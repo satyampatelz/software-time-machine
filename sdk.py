@@ -113,6 +113,17 @@ class Faults:
     pause: bool = True       # one node freezes, messages queue
     crash: bool = True       # one node crashes and restarts from disk
 
+    def __post_init__(self) -> None:
+        for name in ("drop_p", "duplicate_p"):
+            value = getattr(self, name)
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {value}")
+        lo, hi = self.delay_ms
+        if lo < 0 or hi < lo:
+            raise ValueError(
+                f"delay_ms must be (lo, hi) with 0 <= lo <= hi, "
+                f"got {self.delay_ms}")
+
 
 @dataclass
 class Result:
@@ -178,6 +189,8 @@ class Context:
         return self._machine._reachable(self.node_id)
 
     def after(self, delay_ms: int, method: str, *args: Any) -> None:
+        if delay_ms < 0:
+            raise ValueError(f"delay_ms must be >= 0, got {delay_ms}")
         self._machine._timer(self.node_id, delay_ms, method, args)
 
 
@@ -206,14 +219,14 @@ class Machine:
         self.seed = seed
         self.faults = faults or Faults()
         self.engine = Engine(seed)
-        self._nodes = [_Node(factory()) for factory in
-                       [service_factory] * nodes]
-        for node in self._nodes:
-            node.disk = self._snapshot(node.service)
         self._partition: set[int] | None = None
         self._history: list[dict] = []
         self._problems: list[str] = []
         self._features: set[str] = set()
+        self._nodes = [_Node(factory()) for factory in
+                       [service_factory] * nodes]
+        for node_id, node in enumerate(self._nodes):
+            node.disk = self._snapshot_or_problem(node_id, node.service)
         self._rng_streams: dict[tuple[int, str], random.Random] = {}
         self._msg_counter = 0
         self._query_counter: dict[tuple[int, int, str], int] = {}
@@ -227,6 +240,10 @@ class Machine:
         ``invariants`` against final replicas + client history."""
         self._schedule_faults()
         for i, op in enumerate(workload):
+            if op.node is not None and not 0 <= op.node < self.node_count:
+                raise ValueError(
+                    f"op-{i} {op.method}: node {op.node} out of range "
+                    f"0..{self.node_count - 1}")
             node = op.node
             if node is None:
                 node = self.engine.rng_for(f"op:{i}:route").randrange(
@@ -305,7 +322,15 @@ class Machine:
     def _restart(self, node_id: int) -> str:
         node = self._nodes[node_id]
         node.service = self.factory()
-        self._restore(node.service, node.disk)
+        try:
+            self._restore(node.service, node.disk)
+        except Exception as exc:
+            # A raising restore() must not crash the machine either:
+            # record it, and the node comes up with fresh state.
+            self._problems.append(
+                f"restore on node {node_id} raised {exc!r}; "
+                f"node restarted with fresh state")
+            self._features.add("handler-error")
         node.alive = True
         node.paused_until = -1
         self._features.add("restart")
@@ -322,6 +347,19 @@ class Machine:
         if hasattr(service, "snapshot"):
             return copy.deepcopy(service.snapshot())
         return copy.deepcopy(service.__dict__)
+
+    def _snapshot_or_problem(self, node_id: int, service: Any) -> Any:
+        """Snapshot for disk. A service whose snapshot() raises must
+        not crash the machine: the failure is recorded as a problem
+        (the run is not ok) and the previous disk state is kept."""
+        try:
+            return self._snapshot(service)
+        except Exception as exc:
+            self._problems.append(
+                f"snapshot on node {node_id} raised {exc!r}; "
+                f"disk state not updated")
+            self._features.add("handler-error")
+            return self._nodes[node_id].disk
 
     @staticmethod
     def _restore(service: Any, state: Any) -> None:
@@ -352,7 +390,9 @@ class Machine:
                 f"service has no handler {method!r} (node {node_id})")
         ctx = Context(self, node_id, request_id, client)
         result = handler(ctx, *args)
-        node.disk = self._snapshot(node.service)  # persist after handler
+        # Persist after handler; a raising snapshot() is a recorded
+        # problem, not a machine crash, and the handler result stands.
+        node.disk = self._snapshot_or_problem(node_id, node.service)
         return result
 
     def _deliver_client(self, op_id: int, op: Op, node_id: int) -> str:
@@ -499,6 +539,8 @@ def search(service_factory: Callable[[], Any],
            settle_ms: int = 1000) -> SearchResult:
     """Try seeds in order; return the first that breaks an invariant,
     with a ``replay()`` that reproduces it exactly."""
+    if isinstance(seeds, int) and seeds < 0:
+        raise ValueError(f"seeds must be >= 0, got {seeds}")
     seed_range = range(seeds) if isinstance(seeds, int) else seeds
 
     def run_one(seed: int) -> Result:
