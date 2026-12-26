@@ -1,5 +1,7 @@
 # Software Time Machine
 
+[![Tests](https://github.com/satyampatelz/software-time-machine/actions/workflows/tests.yml/badge.svg)](https://github.com/satyampatelz/software-time-machine/actions/workflows/tests.yml)
+
 Deterministic simulation testing for payment systems: run a replicated
 ledger inside a fake world where time, event order, network faults, and
 crashes are all controlled by one seed -- so any bug the machine finds
@@ -202,6 +204,20 @@ Python services written against this API -- the service must use
 `ctx` for time, randomness, and messaging. It is not a hypervisor
 and cannot run arbitrary binaries or unmodified production code.
 
+## Install
+
+```bash
+git clone https://github.com/satyampatelz/software-time-machine
+cd software-time-machine
+pip install .            # no runtime dependencies, Python 3.10+
+time-machine compare --seeds 500
+```
+
+Installing provides the `time-machine` console script (same commands
+as `python3 cli.py ...` below). The layout is flat top-level modules
+listed in `pyproject.toml`, so running from a clone without installing
+works exactly the same.
+
 ## Run it
 
 ```bash
@@ -254,6 +270,11 @@ No dependencies. Python 3.10+.
    matching sequential exactly, and a targeted
    stale-read scenario (buggy breaks read-your-writes and monotonic
    reads, fixed quorum read does not).
+11. `pyproject.toml` -- packaging: `pip install .` + `time-machine`
+    console script, flat `py-modules` layout, zero dependencies.
+    `.github/workflows/tests.yml` -- CI on every push/PR: Python
+    3.10/3.11/3.12, installs the package, runs the full test suite,
+    a compare smoke test, and the examples. `LICENSE` -- MIT.
 
 ## Why this matters
 
@@ -273,3 +294,5 @@ why" into "seed 2, one payment, here is the exact moment it broke."
 - [x] Client history checker: what the customer saw must be true
 - [x] SDK so a real service can run inside the machine
 - [x] Shrink a failing trace to the smallest reproducing case
+- [x] Packaging (`pip install .`, `time-machine` command) + CI on
+      Python 3.10/3.11/3.12
