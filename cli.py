@@ -5,6 +5,7 @@ Examples:
   python3 cli.py run    --mode fixed --seed 42 --payments 60
   python3 cli.py replay --mode buggy --seed 7
   python3 cli.py compare --seeds 500
+  python3 cli.py shrink --mode buggy --seed 0 --payments 40
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import json
 import sys
 
 from cluster import Cluster
+from shrink import shrink
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -76,6 +78,26 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_shrink(args: argparse.Namespace) -> int:
+    result = shrink(args.seed, args.mode, payments=args.payments)
+    verdict = result["verdict"]
+    print(f"mode={args.mode} seed={args.seed}")
+    print(f"original workload: {result['original_size']} payments")
+    if verdict["ok"]:
+        print("no rule broken -- nothing to shrink")
+        return 0
+    print(f"shrunk workload:   {result['shrunk_size']} payments "
+          f"({result['runs']} replay runs)")
+    print("remaining payments:")
+    for p in result["workload"]:
+        print(f"  t={p.at_ms:>3}ms  {p.payment_id:<8} "
+              f"{p.sender}->{p.receiver} {p.amount} via node {p.node_id}")
+    print("broken rule(s):")
+    for problem in verdict["problems"]:
+        print(f"  {problem}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Software Time Machine")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -101,6 +123,11 @@ def main() -> int:
     common(p)
     p.add_argument("--seed", type=int, required=True)
     p.set_defaults(fn=cmd_replay)
+
+    p = sub.add_parser("shrink", help="minimize a failing workload")
+    common(p)
+    p.add_argument("--seed", type=int, required=True)
+    p.set_defaults(fn=cmd_shrink)
 
     p = sub.add_parser("compare", help="buggy vs fixed over many seeds")
     p.add_argument("--seeds", type=int, default=500)
