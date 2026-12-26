@@ -6,6 +6,7 @@ Examples:
   python3 cli.py replay --mode buggy --seed 7
   python3 cli.py compare --seeds 500
   python3 cli.py shrink --mode buggy --seed 0 --payments 40
+  python3 cli.py hunt   --mode buggy --budget 200 --compare
 """
 
 from __future__ import annotations
@@ -14,7 +15,8 @@ import argparse
 import json
 import sys
 
-from cluster import Cluster
+from cluster import FEATURES, Cluster
+from hunt import blind_search, hunt
 from shrink import shrink
 
 
@@ -98,6 +100,33 @@ def cmd_shrink(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_hunt(args: argparse.Namespace) -> int:
+    result = hunt(args.mode, args.budget, payments=args.payments,
+                  hunt_seed=args.hunt_seed)
+    print(f"hunt mode={args.mode} budget={args.budget} "
+          f"hunt-seed={args.hunt_seed}")
+    print(f"runs tried:      {result['seeds_tried']}")
+    print(f"failures found:  {len(result['failures'])}")
+    for failure in result["failures"][:args.show]:
+        print(f"  seed {failure['seed']} ({failure['origin']}, "
+              f"{failure['payments']} payments): {failure['problem']}")
+    if len(result["failures"]) > args.show:
+        print(f"  ... and {len(result['failures']) - args.show} more")
+    print(f"feature coverage: {len(result['features'])}/{len(FEATURES)}")
+    print(f"  {', '.join(result['features'])}")
+    print(f"corpus size:     {result['corpus_size']}")
+    if args.compare:
+        blind = blind_search(args.mode, args.budget,
+                             payments=args.payments)
+        print(f"\nblind sequential, same budget {args.budget}:")
+        print(f"failures found:  {len(blind['failures'])}")
+        print(f"feature coverage: {len(blind['features'])}/{len(FEATURES)}")
+        extra = sorted(set(result["features"]) - set(blind["features"]))
+        if extra:
+            print(f"features only hunt reached: {', '.join(extra)}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Software Time Machine")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -128,6 +157,16 @@ def main() -> int:
     common(p)
     p.add_argument("--seed", type=int, required=True)
     p.set_defaults(fn=cmd_shrink)
+
+    p = sub.add_parser("hunt", help="coverage-guided seed/workload search")
+    common(p)
+    p.add_argument("--budget", type=int, default=200,
+                   help="cluster runs allowed (same unit as blind search)")
+    p.add_argument("--hunt-seed", type=int, default=0)
+    p.add_argument("--show", type=int, default=5)
+    p.add_argument("--compare", action="store_true",
+                   help="also run blind sequential search, same budget")
+    p.set_defaults(fn=cmd_hunt)
 
     p = sub.add_parser("compare", help="buggy vs fixed over many seeds")
     p.add_argument("--seeds", type=int, default=500)
