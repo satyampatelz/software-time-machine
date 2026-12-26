@@ -16,6 +16,8 @@ Examples:
   python3 cli.py shrink --mode buggy --seed 2 --html report.html
   python3 cli.py compare --seeds 500 --profile hot-account
   python3 cli.py hunt   --mode buggy --budget 200 --profile whale --compare
+  python3 cli.py compare --seeds 500 --intensity brutal
+  python3 cli.py compare --seeds 500 --intensity mild
 
 Workload profiles (--profile, default uniform): uniform, bursty
 (payments in tight bursts), hot-account (one draining account takes
@@ -32,7 +34,7 @@ import sys
 
 from dataclasses import asdict
 
-from cluster import FEATURES, PROFILES, Cluster
+from cluster import FEATURES, INTENSITIES, PROFILES, Cluster
 from history import format_history
 from hunt import blind_search, hunt
 from parallel import bench, compare_modes, evaluate_seeds
@@ -73,7 +75,8 @@ def _write_html(path: str, cluster: Cluster, verdict: dict,
 
 def cmd_run(args: argparse.Namespace) -> int:
     cluster = Cluster(args.seed, args.mode, payments=args.payments,
-                      nodes=args.nodes, profile=args.profile)
+                      nodes=args.nodes, profile=args.profile,
+                      intensity=args.intensity)
     verdict = cluster.run()
     if args.trace:
         print("\n".join(cluster.engine.trace))
@@ -115,7 +118,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         for seed in range(args.seeds):
             verdict = Cluster(seed, args.mode, payments=args.payments,
                               nodes=args.nodes,
-                              profile=args.profile).run()
+                              profile=args.profile,
+                              intensity=args.intensity).run()
             searched += 1
             if verdict["history_problems"]:
                 history_failures += 1
@@ -131,7 +135,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         result = evaluate_seeds(range(args.seeds), args.mode,
                                 payments=args.payments,
                                 workers=args.workers, nodes=args.nodes,
-                                profile=args.profile)
+                                profile=args.profile,
+                                intensity=args.intensity)
         searched = result["total"]
         history_failures = result["history_failures"]
         total_failures = result["failures"]
@@ -139,7 +144,7 @@ def cmd_search(args: argparse.Namespace) -> int:
                     for seed in result["failure_seeds"][:args.show]]
     span = f"0..{searched - 1}" if searched else "none"
     print(f"mode={args.mode} nodes={args.nodes} profile={args.profile} "
-          f"searched {searched} seeds "
+          f"intensity={args.intensity} searched {searched} seeds "
           f"({span}), failures shown: {len(failures)}"
           + (f" of {total_failures} total" if total_failures is not None
              else "")
@@ -148,7 +153,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         print(f"  seed {seed}: {problem}")
         print(f"    replay: python3 cli.py replay --mode {args.mode} "
               f"--seed {seed} --nodes {args.nodes} "
-              f"--profile {args.profile}")
+              f"--profile {args.profile} "
+              f"--intensity {args.intensity}")
     return 0
 
 
@@ -156,7 +162,8 @@ def cmd_replay(args: argparse.Namespace) -> int:
     hashes = []
     for attempt in (1, 2):
         cluster = Cluster(args.seed, args.mode, payments=args.payments,
-                          nodes=args.nodes, profile=args.profile)
+                          nodes=args.nodes, profile=args.profile,
+                          intensity=args.intensity)
         verdict = cluster.run()
         hashes.append(verdict["trace_hash"])
         if attempt == 1:
@@ -170,9 +177,10 @@ def cmd_replay(args: argparse.Namespace) -> int:
 def cmd_compare(args: argparse.Namespace) -> int:
     results = compare_modes(args.seeds, payments=args.payments,
                             workers=args.workers, nodes=args.nodes,
-                            profile=args.profile)
+                            profile=args.profile,
+                            intensity=args.intensity)
     print(f"nodes={args.nodes} (quorum {args.nodes // 2 + 1}) "
-          f"profile={args.profile}")
+          f"profile={args.profile} intensity={args.intensity}")
     for mode in ("buggy", "fixed"):
         r = results[mode]
         print(f"{mode:>5}: {r['failures']}/{args.seeds} seeds broke a rule "
@@ -206,10 +214,11 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 def cmd_shrink(args: argparse.Namespace) -> int:
     result = shrink(args.seed, args.mode, payments=args.payments,
-                    nodes=args.nodes, profile=args.profile)
+                    nodes=args.nodes, profile=args.profile,
+                      intensity=args.intensity)
     verdict = result["verdict"]
     print(f"mode={args.mode} seed={args.seed} nodes={args.nodes} "
-          f"profile={args.profile}")
+          f"profile={args.profile} intensity={args.intensity}")
     print(f"original workload: {result['original_size']} payments")
     if verdict["ok"]:
         print("no rule broken -- nothing to shrink")
@@ -234,7 +243,8 @@ def cmd_shrink(args: argparse.Namespace) -> int:
         # state behind the verdict; determinism makes it identical.
         cluster = Cluster(args.seed, args.mode,
                           workload=result["workload"], nodes=args.nodes,
-                          profile=args.profile)
+                          profile=args.profile,
+                          intensity=args.intensity)
         html_verdict = cluster.run()
         if not _write_html(args.html, cluster, html_verdict, note=note):
             return 2
@@ -244,10 +254,10 @@ def cmd_shrink(args: argparse.Namespace) -> int:
 def cmd_hunt(args: argparse.Namespace) -> int:
     result = hunt(args.mode, args.budget, payments=args.payments,
                   hunt_seed=args.hunt_seed, nodes=args.nodes,
-                  profile=args.profile)
+                  profile=args.profile, intensity=args.intensity)
     print(f"hunt mode={args.mode} budget={args.budget} "
           f"hunt-seed={args.hunt_seed} nodes={args.nodes} "
-          f"profile={args.profile}")
+          f"profile={args.profile} intensity={args.intensity}")
     print(f"runs tried:      {result['seeds_tried']}")
     print(f"failures found:  {len(result['failures'])}")
     for failure in result["failures"][:args.show]:
@@ -261,7 +271,8 @@ def cmd_hunt(args: argparse.Namespace) -> int:
     if args.compare:
         blind = blind_search(args.mode, args.budget,
                              payments=args.payments, nodes=args.nodes,
-                             profile=args.profile)
+                             profile=args.profile,
+                             intensity=args.intensity)
         print(f"\nblind sequential, same budget {args.budget}:")
         print(f"failures found:  {len(blind['failures'])}")
         print(f"feature coverage: {len(blind['features'])}/{len(FEATURES)}")
@@ -274,7 +285,8 @@ def cmd_hunt(args: argparse.Namespace) -> int:
 def cmd_breakdown(args: argparse.Namespace) -> int:
     result = breakdown(args.seeds, mode=args.mode,
                        payments=args.payments, workers=args.workers,
-                       nodes=args.nodes, profile=args.profile)
+                       nodes=args.nodes, profile=args.profile,
+                      intensity=args.intensity)
     print(format_breakdown(result))
     return 0
 
@@ -296,6 +308,11 @@ def main() -> int:
                        help="workload shape (default uniform; bursty, "
                             "hot-account, chain, whale stress other "
                             "contention shapes)")
+        p.add_argument("--intensity", choices=list(INTENSITIES),
+                       default="normal",
+                       help="fault severity (default normal; mild = "
+                            "faults rarer/shorter/smaller, brutal = "
+                            "near-certain, long, and large)")
 
     p = sub.add_parser("run", help="run one seed")
     common(p)
@@ -356,6 +373,10 @@ def main() -> int:
                    default="uniform",
                    help="workload shape (default uniform; bursty, "
                         "hot-account, chain, whale)")
+    p.add_argument("--intensity", choices=list(INTENSITIES),
+                   default="normal",
+                   help="fault severity (default normal; mild, "
+                        "brutal)")
     p.set_defaults(fn=cmd_compare)
 
     p = sub.add_parser("bench",

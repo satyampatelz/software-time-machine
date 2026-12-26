@@ -90,6 +90,7 @@ def _header(cluster: Cluster, verdict: dict, note: str | None) -> str:
         ("Mode", verdict["mode"]),
         ("Nodes", f"{verdict['nodes']} (quorum {verdict['quorum']})"),
         ("Workload profile", verdict.get("profile", "uniform")),
+        ("Fault intensity", verdict.get("intensity", "normal")),
         ("Payments", len(cluster.workload)),
         ("Committed / rejected",
          f"{verdict.get('committed', '-')} / {verdict.get('rejected', '-')}"),
@@ -118,6 +119,7 @@ def _header(cluster: Cluster, verdict: dict, note: str | None) -> str:
 <span class="mono">python3 cli.py replay --mode {_e(verdict["mode"])}
 --seed {_e(verdict["seed"])} --nodes {_e(verdict["nodes"])}
 --profile {_e(verdict.get("profile", "uniform"))}
+--intensity {_e(verdict.get("intensity", "normal"))}
 --payments {len(cluster.workload)}</span>
 (the trace hash must match the one above).</p>"""
 
@@ -149,7 +151,11 @@ def _fault_timeline(cluster: Cluster) -> str:
     rows: list[tuple[str, str, str]] = []
 
     partition_nodes = faults.get("partition_nodes") or []
-    if partition_nodes:
+    if partition_nodes and not faults.get("partition_enabled", True):
+        rows.append(("Network partition",
+                     "not injected this seed (intensity roll said no)",
+                     "-"))
+    elif partition_nodes:
         nodes = ", ".join(str(n) for n in partition_nodes)
         rows.append((
             "Network partition",
@@ -160,17 +166,28 @@ def _fault_timeline(cluster: Cluster) -> str:
         rows.append(("Network partition",
                      "none (a single node cannot be partitioned)", "-"))
 
-    rows.append((
-        "Crash / restart",
-        f"node {faults.get('crash_node')} down, WAL replay on restart",
-        f"crash {_fmt_ms(faults.get('crash_at'))}, "
-        f"restart {_fmt_ms(faults.get('restart_at'))}"))
-    rows.append((
-        "Long pause (freeze)",
-        f"node {faults.get('pause_node')} frozen; messages queue and "
-        "burst out on wake",
-        f"{_fmt_ms(faults.get('pause_start'))} - "
-        f"{_fmt_ms(faults.get('pause_end'))}"))
+    if faults.get("crash_enabled", True):
+        rows.append((
+            "Crash / restart",
+            f"node {faults.get('crash_node')} down, WAL replay on "
+            "restart",
+            f"crash {_fmt_ms(faults.get('crash_at'))}, "
+            f"restart {_fmt_ms(faults.get('restart_at'))}"))
+    else:
+        rows.append(("Crash / restart",
+                     "not injected this seed (intensity roll said no)",
+                     "-"))
+    if faults.get("pause_enabled", True):
+        rows.append((
+            "Long pause (freeze)",
+            f"node {faults.get('pause_node')} frozen; messages queue "
+            "and burst out on wake",
+            f"{_fmt_ms(faults.get('pause_start'))} - "
+            f"{_fmt_ms(faults.get('pause_end'))}"))
+    else:
+        rows.append(("Long pause (freeze)",
+                     "not injected this seed (intensity roll said no)",
+                     "-"))
 
     if faults.get("corruption_enabled"):
         corruption = (f"one WAL entry on node "
