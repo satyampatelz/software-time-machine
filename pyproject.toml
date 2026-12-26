@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "software-time-machine"
+version = "0.1.0"
+description = "Deterministic simulation testing for payment systems: find rare ordering bugs by seed and replay them exactly."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Satyam Patel" },
+]
+keywords = ["deterministic-simulation-testing", "dst", "testing", "distributed-systems", "payments"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.scripts]
+time-machine = "cli:main"
+
+[project.urls]
+Homepage = "https://github.com/satyampatelz/software-time-machine"
+Repository = "https://github.com/satyampatelz/software-time-machine"
+
+# Flat module layout: the project is a set of top-level modules in the
+# repo root (no package directory), so they are listed explicitly.
+# This keeps `python3 cli.py ...`, `python3 demo.py`, the examples, and
+# unittest discovery working exactly as before, while `pip install .`
+# provides the same modules plus the `time-machine` console script.
+[tool.setuptools]
+py-modules = [
+    "checker",
+    "cli",
+    "cluster",
+    "demo",
+    "engine",
+    "example_counter",
+    "example_kv",
+    "history",
+    "hunt",
+    "parallel",
+    "payment",
+    "sdk",
+    "shrink",
+    "simulator",
+]
