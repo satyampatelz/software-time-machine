@@ -28,6 +28,22 @@ from parallel import bench, compare_modes, evaluate_seeds
 from shrink import shrink
 
 
+def _non_negative_int(text: str) -> int:
+    """argparse type: counts (seeds/payments/budget/show) may be 0
+    but never negative -- a clean usage error, not a silent no-op."""
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
+    return value
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     cluster = Cluster(args.seed, args.mode, payments=args.payments)
     verdict = cluster.run()
@@ -81,8 +97,9 @@ def cmd_search(args: argparse.Namespace) -> int:
         total_failures = result["failures"]
         failures = [(seed, result["first_problems"][seed])
                     for seed in result["failure_seeds"][:args.show]]
+    span = f"0..{searched - 1}" if searched else "none"
     print(f"mode={args.mode} searched {searched} seeds "
-          f"(0..{searched - 1}), failures shown: {len(failures)}"
+          f"({span}), failures shown: {len(failures)}"
           + (f" of {total_failures} total" if total_failures is not None
              else "")
           + f" (history violations in {history_failures} of them)")
@@ -194,7 +211,7 @@ def main() -> int:
 
     def common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--mode", choices=["buggy", "fixed"], default="buggy")
-        p.add_argument("--payments", type=int, default=40)
+        p.add_argument("--payments", type=_non_negative_int, default=40)
 
     p = sub.add_parser("run", help="run one seed")
     common(p)
@@ -207,9 +224,9 @@ def main() -> int:
 
     p = sub.add_parser("search", help="search seeds for a broken rule")
     common(p)
-    p.add_argument("--seeds", type=int, default=200)
-    p.add_argument("--show", type=int, default=5)
-    p.add_argument("--workers", type=int, default=None,
+    p.add_argument("--seeds", type=_non_negative_int, default=200)
+    p.add_argument("--show", type=_non_negative_int, default=5)
+    p.add_argument("--workers", type=_positive_int, default=None,
                    help="parallel workers (default: CPU count; "
                         "1 = sequential with early stop)")
     p.set_defaults(fn=cmd_search)
@@ -226,36 +243,43 @@ def main() -> int:
 
     p = sub.add_parser("hunt", help="coverage-guided seed/workload search")
     common(p)
-    p.add_argument("--budget", type=int, default=200,
+    p.add_argument("--budget", type=_non_negative_int, default=200,
                    help="cluster runs allowed (same unit as blind search)")
     p.add_argument("--hunt-seed", type=int, default=0)
-    p.add_argument("--show", type=int, default=5)
+    p.add_argument("--show", type=_non_negative_int, default=5)
     p.add_argument("--compare", action="store_true",
                    help="also run blind sequential search, same budget")
     p.set_defaults(fn=cmd_hunt)
 
     p = sub.add_parser("compare", help="buggy vs fixed over many seeds")
-    p.add_argument("--seeds", type=int, default=500)
-    p.add_argument("--payments", type=int, default=40)
-    p.add_argument("--workers", type=int, default=None,
+    p.add_argument("--seeds", type=_non_negative_int, default=500)
+    p.add_argument("--payments", type=_non_negative_int, default=40)
+    p.add_argument("--workers", type=_positive_int, default=None,
                    help="parallel workers (default: CPU count; "
                         "results identical for any worker count)")
     p.set_defaults(fn=cmd_compare)
 
     p = sub.add_parser("bench",
                        help="seeds/sec sequential vs parallel")
-    p.add_argument("--seeds", type=int, default=100,
+    p.add_argument("--seeds", type=_non_negative_int, default=100,
                    help="seeds per mode (both modes are run)")
-    p.add_argument("--payments", type=int, default=40)
+    p.add_argument("--payments", type=_non_negative_int, default=40)
     p.add_argument("--workers", default=None,
                    help="comma list, e.g. 1,2,4 "
                         "(default: 1,2,4,... up to CPU count)")
     p.set_defaults(fn=cmd_bench)
 
     args = parser.parse_args()
-    workers = getattr(args, "workers", None)
-    if isinstance(workers, int) and workers < 1:
-        parser.error("--workers must be at least 1")
+    if args.command == "bench" and args.workers:
+        # bench takes a comma list ("1,2,4"); validate it here so a
+        # typo is a clean usage error (exit 2), never a traceback.
+        try:
+            counts = [int(w) for w in args.workers.split(",") if w.strip()]
+        except ValueError:
+            parser.error("--workers must be a comma list of integers, "
+                         f"e.g. 1,2,4 (got {args.workers!r})")
+        if not counts or any(c < 1 for c in counts):
+            parser.error("--workers counts must each be at least 1")
     return args.fn(args)
 
 
