@@ -55,6 +55,8 @@ def evaluate_seeds(seeds, mode: str, payments: int = 40,
     Returns a deterministic aggregate, identical for any worker count.
     """
     seed_list = list(seeds)
+    if workers is not None and workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
     if workers is None:
         workers = os.cpu_count() or 1
     workers = max(1, min(workers, len(seed_list) or 1))
@@ -95,6 +97,8 @@ def evaluate_seeds(seeds, mode: str, payments: int = 40,
 def compare_modes(seeds: int, payments: int = 40,
                   workers: int | None = None) -> dict[str, dict]:
     """Buggy vs fixed over seeds 0..seeds-1, aggregated deterministically."""
+    if seeds < 0:
+        raise ValueError(f"seeds must be >= 0, got {seeds}")
     return {mode: evaluate_seeds(range(seeds), mode, payments, workers)
             for mode in ("buggy", "fixed")}
 
@@ -117,8 +121,13 @@ def bench(seeds: int = 100, payments: int = 40,
     each worker count. Pool startup is included in parallel timings --
     that is the honest cost a user pays. Failure counts are returned
     per row so callers can verify every row did the same work."""
+    if seeds < 0:
+        raise ValueError(f"seeds must be >= 0, got {seeds}")
     if worker_counts is None:
         worker_counts = default_worker_counts()
+    if any(w < 1 for w in worker_counts):
+        raise ValueError(
+            f"worker counts must each be >= 1, got {worker_counts}")
     rows = []
     for workers in worker_counts:
         start = time.perf_counter()

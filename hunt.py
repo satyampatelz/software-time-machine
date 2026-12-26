@@ -49,6 +49,8 @@ def evaluate(genome: Genome, mode: str) -> dict:
 
 
 def blind_search(mode: str, budget: int, payments: int = 40) -> dict:
+    if budget < 0:
+        raise ValueError(f"budget must be >= 0, got {budget}")
     """Baseline: sequential seeds, standard workload, no guidance."""
     coverage: set[str] = set()
     failures = []
@@ -180,6 +182,8 @@ def hunt(mode: str, budget: int, payments: int = 40,
     Budget is counted in cluster runs, exactly like blind_search, so
     the comparison is apples-to-apples.
     """
+    if budget < 0:
+        raise ValueError(f"budget must be >= 0, got {budget}")
     rng = random.Random(derive_seed(hunt_seed, "hunt"))
     coverage: set[str] = set()
     problem_kinds: set[str] = set()
