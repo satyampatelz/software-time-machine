@@ -219,3 +219,61 @@ hot account draining while replicas disagree about its balance.
 Seed 0 under `hot-account` already ends with the hot account at
 -5100 on every replica; `python3 cli.py shrink --mode buggy
 --seed 0 --profile hot-account` minimizes it like any other failure.
+
+## Fault intensity, 500 seeds each
+
+```bash
+python3 cli.py compare --seeds 500 --workers 4 --intensity mild
+python3 cli.py compare --seeds 500 --workers 4 --intensity normal
+python3 cli.py compare --seeds 500 --workers 4 --intensity brutal
+```
+
+Same workload, same invariants; only fault severity changes.
+`normal` is the original fault model and is bit-identical to before
+intensities existed (same trace hashes, same 430/500 -- pinned by
+regression tests in `test_intensity.py`). The same labelled RNG
+streams are drawn in the same order at every level; only thresholds
+and ranges change, so fault occurrence is monotone per seed (a fault
+that fires at `mild` fires at `brutal` for that seed).
+
+How often each fault actually fired, of 500 seeds:
+
+| fault | mild | normal | brutal |
+|-------|-----:|-------:|-------:|
+| partition | 151 | 500 | 500 |
+| crash | 136 | 500 | 500 |
+| long pause | 138 | 500 | 500 |
+| disk corruption | 6 | 97 | 416 |
+
+Severity when they fire (averages over the 500 seeds): partition
+window 153ms (mild) / 279ms (normal) / 707ms (brutal); pause 76 /
+173 / 397ms; raw clock skew capped at ±60 / ±200 / ±400ms (synced
+residual ±5 / ±20 / ±60ms, with the quorum expiry interval bound
+widened to match). Network: replication drop 5% / 25% / 50%,
+duplicate delivery 0.2% / 1% / 5%, transit slow tail 1% / 5% / 20%.
+
+| intensity | buggy broke a rule | buggy history | fixed | fixed avg committed /40 | fixed avg rejected /40 |
+|-----------|-------------------:|--------------:|------:|------------------------:|-----------------------:|
+| mild | 201/500 (40.2%) | 195/500 | **0/500** | 37.8 | 2.2 |
+| normal | 430/500 (86.0%) | 387/500 | **0/500** | 23.3 | 16.7 |
+| brutal | 454/500 (90.8%) | 417/500 | **0/500** | 7.1 | 32.9 |
+
+(The committed/rejected averages are the mean of the verdict counts
+over the same 500 fixed seeds; `compare` prints the failure counts,
+the averages come from aggregating `Cluster(seed, "fixed",
+intensity=...).run()` verdicts.)
+
+The honest brutal finding is about liveness, not safety. Under
+brutal faults a majority is often unavailable (long partition +
+crash + freeze overlapping) and the synced-clock bound is wide, so
+fixed mode safely rejects most payments -- no quorum, or expiry
+uncertain -- committing only ~7 of 40 per seed. It never commits
+unsafely to stay available: 0/500 safety or history violations.
+That is the correct trade for a payment ledger, and the table puts
+a number on its price. Buggy mode, which never rejects for safety,
+commits more and breaks a rule in 454/500 seeds.
+
+Even at `mild` -- faults in only ~30% of seeds, small skew, rare
+corruption -- buggy breaks a rule in 201/500 seeds, almost all of
+them history violations (195/500): a single stale replica answering
+a balance read is enough, no dramatic fault required.

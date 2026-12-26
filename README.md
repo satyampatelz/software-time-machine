@@ -80,6 +80,19 @@ can be **replayed exactly**, event by event.
   shape. The profile is a hunt-level choice, not a mutation dimension:
   `hunt --profile whale` hunts whale-shaped workloads, and comparing
   profiles means one hunt per profile.
+- **Fault intensity** (`--intensity` on the same commands): `mild`
+  (partition/crash/pause fire in ~30% of seeds, short windows, raw
+  clock skew up to ±60ms, corruption in ~1% of seeds, rare
+  drop/duplicate), `normal` (default; the original fault model,
+  bit-identical for every seed), and `brutal` (everything fires,
+  early and long -- partition window averaging ~700ms, pause up to
+  500ms, raw skew up to ±400ms, corruption in ~83% of seeds, 50%
+  replication drop, 5% duplicate delivery, heavy transit tail).
+  Same labelled RNG streams at every level, only thresholds and
+  ranges change, so a seed is the same world with the dial turned --
+  and a fault that fires at `mild` fires at `brutal` for that seed.
+  Like profile, intensity is a hunt-level choice, not a mutation
+  dimension.
 
 ## Buggy vs fixed
 
@@ -121,6 +134,23 @@ hot-account: buggy 466/500 (history: 366/500), fixed 0/500
 chain:       buggy 441/500 (history: 402/500), fixed 0/500
 whale:       buggy 434/500 (history: 377/500), fixed 0/500
 ```
+
+Fault intensity, 500 seeds each, 3 nodes (full table in RESULTS.md):
+
+```
+mild:   buggy 201/500 (history: 195/500), fixed 0/500
+normal: buggy 430/500 (history: 387/500), fixed 0/500
+brutal: buggy 454/500 (history: 417/500), fixed 0/500
+```
+
+Fixed is clean at every intensity -- safety holds even when brutal
+faults make a majority unavailable for most of the run. What brutal
+costs fixed is liveness, and that is measured too: fixed commits an
+average of 37.8 of 40 payments per seed at `mild`, 23.3 at `normal`,
+and only 7.1 at `brutal`, safely rejecting the rest (no quorum, or
+expiry uncertain under the wider synced-clock bound). Rejecting is
+the correct behaviour when the alternative is committing unsafely;
+the numbers show the price.
 
 Fixed is clean under every shape. The profiles earn their keep in
 *which* rules buggy breaks: negative balances never fired in 2000
@@ -292,6 +322,8 @@ python3 cli.py compare --seeds 500 --nodes 5   # 5-node cluster (quorum 3)
 python3 cli.py compare --seeds 2000 --workers 4
 python3 cli.py compare --seeds 500 --profile hot-account  # draining hot account
 python3 cli.py hunt    --mode buggy --budget 200 --profile whale --compare
+python3 cli.py compare --seeds 500 --intensity mild    # faults rarer/shorter
+python3 cli.py compare --seeds 500 --intensity brutal  # everything fires, long
 python3 cli.py search  --mode buggy --seeds 500 --workers 4
 python3 cli.py bench   --seeds 150          # seeds/sec vs worker count
 python3 cli.py replay  --mode buggy --seed 2   # exact trace, twice
@@ -322,7 +354,8 @@ self-payment) are rejected before they reach the ledger in both modes.
 1. `engine.py` -- deterministic scheduler, virtual time, trace hash.
 2. `cluster.py` -- N-node ledger (default 3), majority quorum vs buggy
    mode, faults, WAL recovery, workload profiles (`uniform`, `bursty`,
-   `hot-account`, `chain`, `whale`).
+   `hot-account`, `chain`, `whale`), fault intensities (`mild`,
+   `normal`, `brutal`).
 3. `cli.py` -- search / run / replay / compare / shrink / hunt / bench /
    breakdown, JSON reports, standalone HTML reports (`--html`).
 4. `parallel.py` -- multiprocessing seed evaluation, deterministic
@@ -345,7 +378,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_hunt.py`, `test_faults.py`, `test_history.py`,
    `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
    `test_results.py`, `test_nodes.py`, `test_report.py`,
-   `test_profiles.py`, `test_queue.py` -- 150 tests,
+   `test_profiles.py`, `test_queue.py`, `test_intensity.py` --
+   167 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -407,3 +441,6 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
 - [x] Standalone HTML report for one seed (`run --html`, `shrink --html`)
 - [x] Workload profiles (`--profile`): bursty / hot-account / chain /
       whale, fixed 0/500 under every shape, uniform bit-identical
+- [x] Fault intensity levels (`--intensity`): mild / normal / brutal,
+      fixed 0/500 at every level (brutal costs liveness, not safety),
+      normal bit-identical
