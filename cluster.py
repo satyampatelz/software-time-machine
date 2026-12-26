@@ -213,6 +213,14 @@ class Entry:
     # to disk. If the disk flips a field later, the checksum no longer
     # matches -- that is how fixed mode detects corruption on restart.
     checksum: str = ""
+    # Memoized checksum verdict, keyed by every field the checksum
+    # covers. Gossip verifies every WAL entry on every round, so
+    # recomputing sha256 each time dominated the profile (1.28M calls
+    # per 400 runs). If a field flips on disk (corruption), the key no
+    # longer matches and the checksum is recomputed -- detection is
+    # unchanged. compare=False: the cache is not part of the entry.
+    _ok_cache: tuple | None = field(default=None, compare=False,
+                                    repr=False)
 
     def __post_init__(self) -> None:
         if not self.checksum:
@@ -224,7 +232,13 @@ class Entry:
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     def checksum_ok(self) -> bool:
-        return self.checksum == self.compute_checksum()
+        key = (self.seq, self.payment_id, self.sender, self.receiver,
+               self.amount, self.checksum)
+        if self._ok_cache is not None and self._ok_cache[0] == key:
+            return self._ok_cache[1]
+        ok = self.checksum == self.compute_checksum()
+        self._ok_cache = (key, ok)
+        return ok
 
 
 @dataclass
@@ -926,7 +940,9 @@ class Cluster:
     def _observe(self) -> None:
         """Coverage observed after every event (divergence is transient:
         replicas may disagree mid-run and still converge by the end)."""
-        snapshots = {tuple(sorted(n.balances.items())) for n in self.nodes}
+        # Balances dicts are always built in ACCOUNTS order, so the
+        # values tuple identifies a snapshot (this runs per event).
+        snapshots = {tuple(n.balances.values()) for n in self.nodes}
         if len(snapshots) > 1:
             self.features.add("replica-divergence")
         if len(snapshots) == 3:
