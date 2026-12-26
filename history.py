@@ -463,31 +463,45 @@ def _search_total_order(payments: list[PaymentHistory],
         return None, (f"history too large for bounded search "
                       f"({len(payments)} payments, {len(reads)} reads)")
     ops: list[HistoryEntry] = [*payments, *reads]
-    # Real-time precedence graph; a cycle (only possible when some
-    # response precedes its invoke) means no order exists at all.
-    pred_all = [0] * len(ops)
-    for i, a in enumerate(ops):
-        for j, b in enumerate(ops):
-            if i != j and b.response_ms is not None and \
-                    b.response_ms < a.invoke_ms:
-                pred_all[i] |= 1 << j
-    remaining = set(range(len(ops)))
-    placed_mask = 0
-    while remaining:
-        ready = [i for i in remaining
-                 if not (pred_all[i] & ~placed_mask)]
-        if not ready:
-            return False, ""
-        for i in ready:
-            placed_mask |= 1 << i
-            remaining.discard(i)
+    # Real-time precedence cycle check. An edge b -> a means
+    # b.response < a.invoke; when every response is at or after its
+    # own invoke, invoke times strictly increase along every edge,
+    # so the graph is acyclic and the O(n^2) check is skipped. Only
+    # an anomalous history (some response precedes its invoke) can
+    # contain a cycle, and only then is the graph built.
+    if any(op.response_ms is not None and op.response_ms < op.invoke_ms
+           for op in ops):
+        pred_all = [0] * len(ops)
+        for i, a in enumerate(ops):
+            for j, b in enumerate(ops):
+                if i != j and b.response_ms is not None and \
+                        b.response_ms < a.invoke_ms:
+                    pred_all[i] |= 1 << j
+        remaining = set(range(len(ops)))
+        placed_mask = 0
+        while remaining:
+            ready = [i for i in remaining
+                     if not (pred_all[i] & ~placed_mask)]
+            if not ready:
+                return False, ""
+            for i in ready:
+                placed_mask |= 1 << i
+                remaining.discard(i)
     if not reads:
         return True, ""
 
-    accounts = {r.account for r in reads}
+    # Accounts are indexed once and balances kept in a list: the
+    # search below runs per buggy seed, and dict lookups by account
+    # name in its inner loops were a measurable share of it. The
+    # traversal order, step counting, and results are unchanged.
+    account_index: dict[str, int] = {}
+    for r in reads:
+        if r.account not in account_index:
+            account_index[r.account] = len(account_index)
+    accounts = set(account_index)
     first_invoke = min(r.invoke_ms for r in reads)
     relevant: list[PaymentHistory] = []
-    balances: dict[str, int] = {}
+    balances = [start_balance] * len(account_index)
     for p in payments:
         if p.sender not in accounts and p.receiver not in accounts:
             continue
@@ -497,11 +511,9 @@ def _search_total_order(payments: list[PaymentHistory],
         if p.response_ms is not None and \
                 p.response_ms < first_invoke:
             if p.sender in accounts:
-                balances[p.sender] = balances.get(
-                    p.sender, start_balance) - p.amount
+                balances[account_index[p.sender]] -= p.amount
             if p.receiver in accounts:
-                balances[p.receiver] = balances.get(
-                    p.receiver, start_balance) + p.amount
+                balances[account_index[p.receiver]] += p.amount
             continue
         relevant.append(p)
 
@@ -510,62 +522,72 @@ def _search_total_order(payments: list[PaymentHistory],
     entries: list[HistoryEntry] = [*relevant, *reads]
     pred = [0] * n
     for i, a in enumerate(entries):
+        mask = 0
         for j, b in enumerate(entries):
             if i != j and b.response_ms is not None and \
                     b.response_ms < a.invoke_ms:
-                pred[i] |= 1 << j
-    effects: list[dict[str, int]] = []
+                mask |= 1 << j
+        pred[i] = mask
+    # Per payment: (account index, delta) pairs, sender merged with
+    # receiver when both are the same read account (self-payment).
+    effects: list[tuple[tuple[int, int], ...]] = []
     for p in relevant:
-        effect: dict[str, int] = {}
+        merged: dict[int, int] = {}
         if p.sender in accounts:
-            effect[p.sender] = effect.get(p.sender, 0) - p.amount
+            idx = account_index[p.sender]
+            merged[idx] = merged.get(idx, 0) - p.amount
         if p.receiver in accounts:
-            effect[p.receiver] = effect.get(p.receiver, 0) + p.amount
-        effects.append(effect)
+            idx = account_index[p.receiver]
+            merged[idx] = merged.get(idx, 0) + p.amount
+        effects.append(tuple(merged.items()))
     # Per read: payments forced before it (must be included in its
-    # prefix) and optional payments (may or may not be), for the
-    # forward check that its balance is still reachable.
-    read_forced: list[list[tuple[int, int]]] = []
-    read_optional: list[list[tuple[int, int]]] = []
-    for r in reads:
+    # prefix) and optional payments (may or may not be), as
+    # (placed-bit, effect) pairs, for the forward check that its
+    # balance is still reachable.
+    read_data: list[tuple[int, int, int | None,
+                          list[tuple[int, int]],
+                          list[tuple[int, int]]]] = []
+    for ri, r in enumerate(reads):
         forced: list[tuple[int, int]] = []
         optional: list[tuple[int, int]] = []
+        r_idx = account_index[r.account]
         for i, p in enumerate(relevant):
-            effect = effects[i].get(r.account, 0)
+            effect = 0
+            for idx, delta in effects[i]:
+                if idx == r_idx:
+                    effect = delta
+                    break
             if effect == 0:
                 continue
             if p.response_ms is not None and \
                     p.response_ms < r.invoke_ms:
-                forced.append((i, effect))
+                forced.append((1 << i, effect))
             elif r.response_ms is not None and \
                     r.response_ms < p.invoke_ms:
                 continue
             else:
-                optional.append((i, effect))
-        read_forced.append(forced)
-        read_optional.append(optional)
-
-    def balance(account: str) -> int:
-        return balances.get(account, start_balance)
+                optional.append((1 << i, effect))
+        read_data.append((1 << (n_pay + ri), r_idx, r.balance,
+                          forced, optional))
 
     def forward_ok(placed: int) -> bool:
-        for ri, r in enumerate(reads):
-            if placed >> (n_pay + ri) & 1:
+        for read_bit, r_idx, r_balance, forced, optional in read_data:
+            if placed & read_bit:
                 continue
-            base = balance(r.account)  # type: ignore[arg-type]
-            for i, effect in read_forced[ri]:
-                if not (placed >> i & 1):
+            base = balances[r_idx]
+            for bit, effect in forced:
+                if not placed & bit:
                     base += effect
             low = high = gcd = 0
-            for i, effect in read_optional[ri]:
-                if placed >> i & 1:
+            for bit, effect in optional:
+                if placed & bit:
                     continue
                 if effect < 0:
                     low += effect
                 else:
                     high += effect
                 gcd = math.gcd(gcd, abs(effect))
-            need = (r.balance or 0) - base
+            need = (r_balance or 0) - base
             if need < low or need > high:
                 return False
             if gcd and need % gcd:
@@ -601,24 +623,26 @@ def _search_total_order(payments: list[PaymentHistory],
         # payments before it, and any valid order with it later can
         # move it to here -- its real-time predecessors are already
         # placed and the balance already matches. No branching lost.
-        for ri, r in enumerate(reads):
+        for ri, (read_bit, r_idx, r_balance, _f, _o) in \
+                enumerate(read_data):
             i = n_pay + ri
-            if placed >> i & 1 or (pred[i] & ~placed):
+            if placed & read_bit or (pred[i] & ~placed):
                 continue
-            if balance(r.account) == r.balance:
-                if dfs(placed | (1 << i), count + 1):
+            if balances[r_idx] == r_balance:
+                if dfs(placed | read_bit, count + 1):
                     return True
                 dead.add(placed)
                 return False
         for i in candidates:
-            if placed >> i & 1 or (pred[i] & ~placed):
+            bit = 1 << i
+            if placed & bit or (pred[i] & ~placed):
                 continue
-            for account, delta in effects[i].items():
-                balances[account] = balance(account) + delta
-            if dfs(placed | (1 << i), count + 1):
+            for idx, delta in effects[i]:
+                balances[idx] += delta
+            if dfs(placed | bit, count + 1):
                 return True
-            for account, delta in effects[i].items():
-                balances[account] -= delta
+            for idx, delta in effects[i]:
+                balances[idx] -= delta
         dead.add(placed)
         return False
 
