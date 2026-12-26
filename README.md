@@ -70,6 +70,16 @@ can be **replayed exactly**, event by event.
   duplicates, same-sender bursts. Mutating the seed integer alone
   cannot work: a seed is hashed into its world, so seed+1 is unrelated;
   the workload is the structured part a fuzzer can climb.
+- **Workload profiles** (`--profile` on run/replay/search/compare/
+  shrink/hunt/breakdown): `uniform` (default; every pre-profile seed
+  is bit-identical), `bursty` (bursts of 8 payments land within ~5ms),
+  `hot-account` (~80% of payments touch one draining account -- large
+  sends, small receives), `chain` (A->B->C->... dependent payments of
+  3000-5000), and `whale` (~15% huge payments of 6000-12000 among
+  small ones). Same faults, same invariants, different contention
+  shape. The profile is a hunt-level choice, not a mutation dimension:
+  `hunt --profile whale` hunts whale-shaped workloads, and comparing
+  profiles means one hunt per profile.
 
 ## Buggy vs fixed
 
@@ -101,6 +111,22 @@ do not prove are in [RESULTS.md](RESULTS.md)):
 500 seeds, 5 nodes:  buggy 440/500 (history: 403/500), fixed 0/500
 500 seeds, 7 nodes:  buggy 459/500 (history: 411/500), fixed 0/500
 ```
+
+Workload profiles, 500 seeds each, 3 nodes (full table in RESULTS.md):
+
+```
+uniform:     buggy 430/500 (history: 387/500), fixed 0/500
+bursty:      buggy 434/500 (history: 398/500), fixed 0/500
+hot-account: buggy 466/500 (history: 366/500), fixed 0/500
+chain:       buggy 441/500 (history: 402/500), fixed 0/500
+whale:       buggy 434/500 (history: 377/500), fixed 0/500
+```
+
+Fixed is clean under every shape. The profiles earn their keep in
+*which* rules buggy breaks: negative balances never fired in 2000
+uniform seeds, but under `hot-account` they fire in 346/500 buggy
+seeds (whale 125/500, chain 62/500) -- the draining account is
+exactly the contention shape the uniform workload cannot produce.
 
 History violations are most of the buggy total: a system that acks a
 payment on one node and then answers balance reads from any single
@@ -258,6 +284,8 @@ works exactly the same.
 python3 cli.py compare --seeds 500          # buggy vs fixed (parallel)
 python3 cli.py compare --seeds 500 --nodes 5   # 5-node cluster (quorum 3)
 python3 cli.py compare --seeds 2000 --workers 4
+python3 cli.py compare --seeds 500 --profile hot-account  # draining hot account
+python3 cli.py hunt    --mode buggy --budget 200 --profile whale --compare
 python3 cli.py search  --mode buggy --seeds 500 --workers 4
 python3 cli.py bench   --seeds 150          # seeds/sec vs worker count
 python3 cli.py replay  --mode buggy --seed 2   # exact trace, twice
@@ -286,7 +314,8 @@ self-payment) are rejected before they reach the ledger in both modes.
 
 1. `engine.py` -- deterministic scheduler, virtual time, trace hash.
 2. `cluster.py` -- N-node ledger (default 3), majority quorum vs buggy
-   mode, faults, WAL recovery.
+   mode, faults, WAL recovery, workload profiles (`uniform`, `bursty`,
+   `hot-account`, `chain`, `whale`).
 3. `cli.py` -- search / run / replay / compare / shrink / hunt / bench /
    breakdown, JSON reports, standalone HTML reports (`--html`).
 4. `parallel.py` -- multiprocessing seed evaluation, deterministic
@@ -307,7 +336,8 @@ self-payment) are rejected before they reach the ledger in both modes.
 10. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
    `test_hunt.py`, `test_faults.py`, `test_history.py`,
    `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
-   `test_results.py`, `test_nodes.py`, `test_report.py` -- 125 tests,
+   `test_results.py`, `test_nodes.py`, `test_report.py`,
+   `test_profiles.py` -- 142 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -367,3 +397,5 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
 - [x] Docs: ARCHITECTURE.md, CONTRIBUTING.md, CHANGELOG.md
 - [x] Hardening: edge cases + input validation (90 tests)
 - [x] Standalone HTML report for one seed (`run --html`, `shrink --html`)
+- [x] Workload profiles (`--profile`): bursty / hot-account / chain /
+      whale, fixed 0/500 under every shape, uniform bit-identical

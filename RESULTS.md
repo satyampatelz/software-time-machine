@@ -7,7 +7,8 @@ counts do not -- every run is deterministic from its seed, and
 parallel aggregation is identical for any worker count.
 
 Setup for all runs unless stated: 3-node replicated ledger,
-40 payments per run, seeds `0..N-1`, full fault model (partition +
+40 payments per run, `uniform` workload profile, seeds `0..N-1`,
+full fault model (partition +
 heal, crash/restart, pause, clock skew, disk corruption, dropped /
 duplicated / delayed messages), ledger invariants + client-history
 checker both active.
@@ -70,7 +71,9 @@ Reading the table honestly:
   when applied twice; and buggy acks, while premature, still carry a
   commit seq. The coverage-guided hunt below *does* reach
   `negative-balance` as a feature by mutating workloads -- the class
-  exists, the standard workload just does not trigger it.
+  exists, the standard workload just does not trigger it. The
+  workload profiles below trigger it without any mutation:
+  `hot-account` reaches negative balances in 346/500 buggy seeds.
 
 ## Coverage-guided hunt vs blind search
 
@@ -121,8 +124,10 @@ Does not prove:
 
 - Correctness in general. This is simulation testing, not a proof:
   seeds sample the space, they do not exhaust it.
-- Anything outside the model: one workload profile (40 payments,
-  5 accounts), 3 nodes, single-process Python simulation of the
+- Anything outside the model: five workload profiles (below, 500
+  seeds each; the 2000-seed run is `uniform`), 40 payments,
+  5 accounts, 3 nodes for the headline numbers, single-process
+  Python simulation of the
   ledger logic -- not the real network, disk, OS, or a production
   binary. Real systems also fail in ways this fault model does not
   contain (Byzantine behaviour, correlated failures, operator error).
@@ -167,3 +172,50 @@ one node there is no replica to recover a corrupted WAL entry from,
 so an acked payment can be lost. With corruption disabled, fixed
 single-node is 0/200. That is exactly the failure replication exists
 to prevent; nodes=1 is a sanity mode, not a safe deployment.
+
+## Workload profiles, 500 seeds each
+
+```bash
+python3 cli.py compare --seeds 500 --workers 4 --profile uniform
+python3 cli.py compare --seeds 500 --workers 4 --profile bursty
+python3 cli.py compare --seeds 500 --workers 4 --profile hot-account
+python3 cli.py compare --seeds 500 --workers 4 --profile chain
+python3 cli.py compare --seeds 500 --workers 4 --profile whale
+python3 cli.py breakdown --mode buggy --seeds 500 --workers 4 --profile hot-account
+```
+
+Same fault model, same invariants, same client reads; only the
+payment shape changes. `uniform` is the original workload and is
+bit-identical to before profiles existed (same trace hashes, same
+430/500 -- pinned by regression tests in `test_profiles.py`).
+
+| profile | shape | buggy broke a rule | buggy history | fixed |
+|---------|-------|-------------------:|--------------:|------:|
+| uniform | amounts 100-700, times 0-400ms | 430/500 (86.0%) | 387/500 | **0/500** |
+| bursty | bursts of 8 within ~5ms | 434/500 (86.8%) | 398/500 | **0/500** |
+| hot-account | ~80% touch one draining account | 466/500 (93.2%) | 366/500 | **0/500** |
+| chain | A->B->C->..., 3000-5000, 10ms apart | 441/500 (88.2%) | 402/500 | **0/500** |
+| whale | ~15% payments of 6000-12000 | 434/500 (86.8%) | 377/500 | **0/500** |
+
+Fixed is 0/500 under every shape: quorum commit with atomic
+check-and-debit does not care how contention is shaped, which is the
+point of measuring it. Buggy totals move modestly (history
+violations dominate everywhere), but *which* ledger rules break
+changes completely. Negative-balance seeds in buggy mode, from
+`breakdown --seeds 500` per profile:
+
+| profile | negative-balance seeds | instances | first seed |
+|---------|-----------------------:|----------:|-----------:|
+| uniform (2000 seeds) | 0/2000 | 0 | -- |
+| bursty | 0/500 | 0 | -- |
+| hot-account | **346/500 (69.2%)** | 1029 | 0 |
+| chain | 62/500 (12.4%) | 179 | 0 |
+| whale | 125/500 (25.0%) | 400 | 2 |
+
+That is the honest value of the profiles: a failure class the
+standard workload never reaches in 2000 seeds is the *majority*
+outcome under the shape real payment systems actually fear -- one
+hot account draining while replicas disagree about its balance.
+Seed 0 under `hot-account` already ends with the hot account at
+-5100 on every replica; `python3 cli.py shrink --mode buggy
+--seed 0 --profile hot-account` minimizes it like any other failure.
