@@ -25,17 +25,44 @@ against properties a customer is entitled to expect:
    had applied for that account (the read's seen set). A balance that
    matches no such state -- double-applied, corrupted, half-applied --
    is a lie the customer was told.
+6. **Serializability (total order)**: there is a single total order
+   of the acknowledged-committed payments and the successful reads
+   that (a) extends real-time order (an operation that responded
+   before another was invoked comes first), (b) makes every read's
+   balance equal the balance from applying exactly the payments
+   before it in that order (the prefix property), and (c) agrees
+   with the commit sequence numbers carried by the acks -- the seq
+   is the system's own claim of a total order, so the seq order
+   itself must be a valid serialization, not just some order.
 
-This is linearizability-*style* checking, not a full linearizability
-proof: it checks the real-time-order properties above over the
-recorded history, not the existence of a sequential ordering for
-every overlapping operation. The definitions are deliberately precise
-so a violation always names the exact history entries involved.
+Properties 1-5 are linearizability-*style* checks. Property 6 goes
+further: the seq order is checked directly as a candidate
+serialization (polynomial), and if it fails, a bounded backtracking
+search (Wing-Gong style, with a step cap) decides whether *any*
+total order explains the history, so the report can distinguish
+"the seq numbering lied but the history is explainable" from "no
+order explains what the customer saw". If the search hits its cap
+it says so ("inconclusive") instead of guessing; the seq-order
+violation itself is already proven at that point, so the verdict
+never depends on the search finishing. This is still not a general
+linearizability checker for arbitrary operations: the operation set
+is this ledger's payments and balance reads, and rejected/lost
+payments are judged by properties 3-4, not placed in the order.
+The definitions are deliberately precise so a violation always
+names the exact history entries involved.
 """
 
 from __future__ import annotations
 
+import math
+import sys
 from dataclasses import dataclass, field
+
+# Step cap for the serializability search (one step = one search
+# node). Histories here are ~40 payments + ~4 reads; measured on
+# buggy seeds the search usually finishes in tens of steps, and the
+# cap bounds the pathological tail to a few milliseconds per run.
+DEFAULT_SEARCH_BUDGET = 5000
 
 
 @dataclass
@@ -108,13 +135,17 @@ def format_history(history: list[HistoryEntry]) -> str:
 def check_history(history: list[HistoryEntry],
                   final_committed: dict[str, int],
                   max_apply_count: dict[str, int],
-                  start_balance: int) -> list[str]:
-    """Check the five properties; return one string per violation,
+                  start_balance: int,
+                  search_budget: int = DEFAULT_SEARCH_BUDGET,
+                  ) -> list[str]:
+    """Check the six properties; return one string per violation,
     each naming the exact history entries involved.
 
     ``final_committed`` maps payment_id -> commit seq at end of run.
     ``max_apply_count`` maps payment_id -> the most times any single
     replica applied it (exactly-once means this is at most 1).
+    ``search_budget`` caps the serializability search (property 6);
+    see ``check_serializability``.
     """
     problems: list[str] = []
     payments = [e for e in history if isinstance(e, PaymentHistory)]
@@ -259,4 +290,381 @@ def check_history(history: list[HistoryEntry],
                 f"read-consistency: watermark {r.watermark} below "
                 f"seen commit seq {max(seen_seqs)}: [{r.summary()}]")
 
+    # -- 6: serializability (total order) -----------------------------
+    problems.extend(check_serializability(
+        history, start_balance, search_budget=search_budget))
+
     return problems
+
+
+# -- 6: serializability -----------------------------------------------
+#
+# The operations placed in the total order are the payments the
+# customer was told committed (one per payment_id; duplicate acks
+# are property 3's problem) and the successful balance reads.
+# Rejected/lost payments never committed as far as the customer
+# knows, so they have no place in the order.
+
+def _committed_ops(history: list[HistoryEntry],
+                   ) -> tuple[list[PaymentHistory], list[ReadHistory]]:
+    by_id: dict[str, PaymentHistory] = {}
+    for e in history:
+        if isinstance(e, PaymentHistory) and e.status == "committed":
+            current = by_id.get(e.payment_id)
+            if current is None or (e.response_ms or 0) < \
+                    (current.response_ms or 0):
+                by_id[e.payment_id] = e
+    reads = [e for e in history
+             if isinstance(e, ReadHistory) and e.status == "ok"
+             and e.balance is not None]
+    return list(by_id.values()), reads
+
+
+def _seq_order_problem(payments: list[PaymentHistory],
+                       reads: list[ReadHistory],
+                       start_balance: int) -> str | None:
+    """Is the ack seq order itself a valid serialization?
+
+    Returns None if yes, else a description of the first violation
+    found. Polynomial: payments are ordered by seq, each read must
+    be placeable at a prefix position of that order consistent with
+    real-time order (payments acked before the read was invoked are
+    before it; payments invoked after the read responded are after
+    it) where the prefix balance equals the observed balance, and
+    read positions must respect real-time order between reads.
+    """
+    for p in payments:
+        if p.seq is None:
+            return (f"{p.payment_id} was acknowledged committed "
+                    f"without a seq, so the ack seqs do not define "
+                    f"a total order: [{p.summary()}]")
+    by_seq: dict[int, PaymentHistory] = {}
+    for p in payments:
+        other = by_seq.get(p.seq)  # type: ignore[arg-type]
+        if other is not None:
+            return (f"seq {p.seq} was assigned to two payments, so "
+                    f"the ack seqs do not define a total order: "
+                    f"[{other.summary()}] and [{p.summary()}]")
+        by_seq[p.seq] = p  # type: ignore[index]
+    order = sorted(payments, key=lambda p: p.seq)  # type: ignore[arg-type]
+    rank = {p.payment_id: i for i, p in enumerate(order)}
+
+    # Real-time order between payments vs seq order, by sweep line:
+    # for each payment b, every a with a.response < b.invoke must
+    # have rank(a) < rank(b).
+    by_response = sorted(
+        (p for p in payments if p.response_ms is not None),
+        key=lambda p: p.response_ms)  # type: ignore[arg-type]
+    worst: PaymentHistory | None = None
+    i = 0
+    for b in sorted(payments, key=lambda p: p.invoke_ms):
+        while i < len(by_response) and \
+                (by_response[i].response_ms or 0) < b.invoke_ms:
+            a = by_response[i]
+            if worst is None or rank[a.payment_id] > \
+                    rank[worst.payment_id]:
+                worst = a
+            i += 1
+        if worst is not None and rank[worst.payment_id] > \
+                rank[b.payment_id]:
+            return (f"{worst.payment_id} was acknowledged at "
+                    f"{worst.response_ms}ms before {b.payment_id} "
+                    f"was invoked at {b.invoke_ms}ms, but its seq "
+                    f"{worst.seq} is after {b.payment_id}'s seq "
+                    f"{b.seq}: [{worst.summary()}] then "
+                    f"[{b.summary()}]")
+
+    # Prefix balances per read account: prefix[a][k] is a's balance
+    # after applying the first k payments in seq order.
+    accounts = {r.account for r in reads}
+    prefix: dict[str, list[int]] = {
+        a: [start_balance] for a in accounts}
+    for p in order:
+        for a in accounts:
+            balance = prefix[a][-1]
+            if p.sender == a:
+                balance -= p.amount
+            if p.receiver == a:
+                balance += p.amount
+            prefix[a].append(balance)
+
+    # Allowed prefix positions per read.
+    allowed: list[list[int]] = []
+    bounds: list[tuple[int, int]] = []
+    for r in reads:
+        lo, hi = 0, len(order)
+        for p in payments:
+            if p.response_ms is not None and \
+                    p.response_ms < r.invoke_ms:
+                lo = max(lo, rank[p.payment_id] + 1)
+            if r.response_ms is not None and \
+                    r.response_ms < p.invoke_ms:
+                hi = min(hi, rank[p.payment_id])
+        bounds.append((lo, hi))
+        allowed.append([k for k in range(lo, hi + 1)
+                        if prefix[r.account][k] == r.balance])
+
+    # Place reads greedily in invoke order (a real-time predecessor
+    # read was necessarily invoked earlier), each at its smallest
+    # allowed position not before its predecessors' positions.
+    # Smallest-first is optimal here: positions only constrain
+    # successors from below, so no feasible placement is lost.
+    chosen: dict[int, int] = {}
+    for idx in sorted(range(len(reads)),
+                      key=lambda j: (reads[j].invoke_ms,
+                                     reads[j].response_ms or 0)):
+        r = reads[idx]
+        floor = 0
+        floor_read: ReadHistory | None = None
+        for j, pos in chosen.items():
+            if reads[j].response_ms is not None and \
+                    reads[j].response_ms < r.invoke_ms and \
+                    pos > floor:
+                floor, floor_read = pos, reads[j]
+        candidates = [k for k in allowed[idx] if k >= floor]
+        if candidates:
+            chosen[idx] = candidates[0]
+            continue
+        lo, hi = bounds[idx]
+        if not allowed[idx]:
+            return (f"read of {r.account} showed balance "
+                    f"{r.balance}, which matches no prefix of the "
+                    f"seq order it could be placed at (positions "
+                    f"{lo}..{hi} of {len(order)} payments): "
+                    f"[{r.summary()}]")
+        return (f"reads cannot both be placed in the seq order "
+                f"respecting real-time order: [{floor_read.summary()}] "  # type: ignore[union-attr]
+                f"then [{r.summary()}]")
+    return None
+
+
+def _search_total_order(payments: list[PaymentHistory],
+                        reads: list[ReadHistory],
+                        start_balance: int,
+                        budget: int) -> tuple[bool | None, str]:
+    """Bounded search for ANY valid total order (seq ignored).
+
+    Returns (True, "") if an order exists, (False, "") if the
+    search exhausted the space proving none does, and (None, note)
+    if it gave up: step budget hit, or history too large for the
+    bounded search. Wing-Gong style backtracking over operation
+    placement with real-time precedence, dead-state memoization on
+    the placed set, and forward checking on read balances.
+
+    Reductions that keep the search exact: payments affecting no
+    read account are dropped (they can always be re-inserted
+    respecting real-time order without changing any read balance);
+    payments forced after every read are dropped (placed last);
+    payments forced before every read are applied up front.
+    """
+    if budget <= 0:
+        return None, f"search budget {budget} steps"
+    if len(payments) * max(1, len(reads)) > 20_000:
+        return None, (f"history too large for bounded search "
+                      f"({len(payments)} payments, {len(reads)} reads)")
+    ops: list[HistoryEntry] = [*payments, *reads]
+    # Real-time precedence graph; a cycle (only possible when some
+    # response precedes its invoke) means no order exists at all.
+    pred_all = [0] * len(ops)
+    for i, a in enumerate(ops):
+        for j, b in enumerate(ops):
+            if i != j and b.response_ms is not None and \
+                    b.response_ms < a.invoke_ms:
+                pred_all[i] |= 1 << j
+    remaining = set(range(len(ops)))
+    placed_mask = 0
+    while remaining:
+        ready = [i for i in remaining
+                 if not (pred_all[i] & ~placed_mask)]
+        if not ready:
+            return False, ""
+        for i in ready:
+            placed_mask |= 1 << i
+            remaining.discard(i)
+    if not reads:
+        return True, ""
+
+    accounts = {r.account for r in reads}
+    first_invoke = min(r.invoke_ms for r in reads)
+    relevant: list[PaymentHistory] = []
+    balances: dict[str, int] = {}
+    for p in payments:
+        if p.sender not in accounts and p.receiver not in accounts:
+            continue
+        if all(r.response_ms is not None and
+               r.response_ms < p.invoke_ms for r in reads):
+            continue
+        if p.response_ms is not None and \
+                p.response_ms < first_invoke:
+            if p.sender in accounts:
+                balances[p.sender] = balances.get(
+                    p.sender, start_balance) - p.amount
+            if p.receiver in accounts:
+                balances[p.receiver] = balances.get(
+                    p.receiver, start_balance) + p.amount
+            continue
+        relevant.append(p)
+
+    n_pay = len(relevant)
+    n = n_pay + len(reads)
+    entries: list[HistoryEntry] = [*relevant, *reads]
+    pred = [0] * n
+    for i, a in enumerate(entries):
+        for j, b in enumerate(entries):
+            if i != j and b.response_ms is not None and \
+                    b.response_ms < a.invoke_ms:
+                pred[i] |= 1 << j
+    effects: list[dict[str, int]] = []
+    for p in relevant:
+        effect: dict[str, int] = {}
+        if p.sender in accounts:
+            effect[p.sender] = effect.get(p.sender, 0) - p.amount
+        if p.receiver in accounts:
+            effect[p.receiver] = effect.get(p.receiver, 0) + p.amount
+        effects.append(effect)
+    # Per read: payments forced before it (must be included in its
+    # prefix) and optional payments (may or may not be), for the
+    # forward check that its balance is still reachable.
+    read_forced: list[list[tuple[int, int]]] = []
+    read_optional: list[list[tuple[int, int]]] = []
+    for r in reads:
+        forced: list[tuple[int, int]] = []
+        optional: list[tuple[int, int]] = []
+        for i, p in enumerate(relevant):
+            effect = effects[i].get(r.account, 0)
+            if effect == 0:
+                continue
+            if p.response_ms is not None and \
+                    p.response_ms < r.invoke_ms:
+                forced.append((i, effect))
+            elif r.response_ms is not None and \
+                    r.response_ms < p.invoke_ms:
+                continue
+            else:
+                optional.append((i, effect))
+        read_forced.append(forced)
+        read_optional.append(optional)
+
+    def balance(account: str) -> int:
+        return balances.get(account, start_balance)
+
+    def forward_ok(placed: int) -> bool:
+        for ri, r in enumerate(reads):
+            if placed >> (n_pay + ri) & 1:
+                continue
+            base = balance(r.account)  # type: ignore[arg-type]
+            for i, effect in read_forced[ri]:
+                if not (placed >> i & 1):
+                    base += effect
+            low = high = gcd = 0
+            for i, effect in read_optional[ri]:
+                if placed >> i & 1:
+                    continue
+                if effect < 0:
+                    low += effect
+                else:
+                    high += effect
+                gcd = math.gcd(gcd, abs(effect))
+            need = (r.balance or 0) - base
+            if need < low or need > high:
+                return False
+            if gcd and need % gcd:
+                return False
+        return True
+
+    candidates = sorted(
+        range(n_pay),
+        key=lambda i: (relevant[i].seq is None,
+                       relevant[i].seq or 0,
+                       relevant[i].invoke_ms,
+                       relevant[i].payment_id))
+    steps = 0
+    dead: set[int] = set()
+
+    class _BudgetHit(Exception):
+        pass
+
+    def dfs(placed: int, count: int) -> bool:
+        nonlocal steps
+        if count == n:
+            return True
+        if placed in dead:
+            return False
+        steps += 1
+        if steps > budget:
+            raise _BudgetHit
+        if not forward_ok(placed):
+            dead.add(placed)
+            return False
+        # A read that can be placed now (predecessors placed, balance
+        # matches) is placed immediately: delaying it can only add
+        # payments before it, and any valid order with it later can
+        # move it to here -- its real-time predecessors are already
+        # placed and the balance already matches. No branching lost.
+        for ri, r in enumerate(reads):
+            i = n_pay + ri
+            if placed >> i & 1 or (pred[i] & ~placed):
+                continue
+            if balance(r.account) == r.balance:
+                if dfs(placed | (1 << i), count + 1):
+                    return True
+                dead.add(placed)
+                return False
+        for i in candidates:
+            if placed >> i & 1 or (pred[i] & ~placed):
+                continue
+            for account, delta in effects[i].items():
+                balances[account] = balance(account) + delta
+            if dfs(placed | (1 << i), count + 1):
+                return True
+            for account, delta in effects[i].items():
+                balances[account] -= delta
+        dead.add(placed)
+        return False
+
+    old_limit = sys.getrecursionlimit()
+    if old_limit < n + 1000:
+        sys.setrecursionlimit(n + 1000)
+    try:
+        return dfs(0, 0), ""
+    except _BudgetHit:
+        return None, f"search budget {budget} steps"
+    finally:
+        if sys.getrecursionlimit() != old_limit:
+            sys.setrecursionlimit(old_limit)
+
+
+def check_serializability(history: list[HistoryEntry],
+                          start_balance: int,
+                          search_budget: int = DEFAULT_SEARCH_BUDGET,
+                          ) -> list[str]:
+    """Property 6: a single total order explains the history, and
+    the ack seq order is such an order.
+
+    The seq order is checked first as a candidate serialization.
+    If it is valid, the history is serializable and no search runs
+    (this is the fixed-mode path: fast and exact). If it is not,
+    that alone is a violation -- the seq numbers claimed an order
+    the customer's observations contradict -- and a bounded search
+    then determines whether some other order explains the history,
+    purely to say which kind of lie it was. An inconclusive search
+    is reported as inconclusive, never as a pass or a proof.
+    """
+    payments, reads = _committed_ops(history)
+    if not payments and not reads:
+        return []
+    seq_problem = _seq_order_problem(payments, reads, start_balance)
+    if seq_problem is None:
+        return []
+    exists, note = _search_total_order(payments, reads, start_balance,
+                                       search_budget)
+    if exists:
+        detail = ("although another total order does explain the "
+                  "history")
+    elif exists is False:
+        detail = "and no total order explains the history"
+    else:
+        detail = (f"and whether another total order explains the "
+                  f"history is inconclusive ({note})")
+    return [f"serializability: ack seq order is not a valid total "
+            f"order: {seq_problem}; {detail}"]
