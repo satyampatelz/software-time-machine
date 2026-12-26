@@ -47,13 +47,15 @@ class HuntTests(unittest.TestCase):
 
     def test_hunt_beats_blind_on_coverage(self) -> None:
         # Same run budget. Hunt searches a wider input space (mutated
-        # workloads), so this is the honest claim being tested.
+        # workloads), so coverage is the honest claim being tested.
+        # Failure *count* no longer discriminates since B4: history
+        # violations (stale single-replica reads) make even blind
+        # search fail ~90% of seeds, near the ceiling.
         blind = blind_search("buggy", budget=100)
         guided = hunt("buggy", budget=100, hunt_seed=0)
         self.assertGreater(len(guided["features"]),
                            len(blind["features"]))
-        self.assertGreater(len(guided["failures"]),
-                           len(blind["failures"]))
+        self.assertGreater(len(guided["failures"]), 50)
 
 
 if __name__ == "__main__":
