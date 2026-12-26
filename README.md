@@ -20,6 +20,11 @@ can be **replayed exactly**, event by event.
   replicas converge to identical balances after sync.
 - A **CLI** (`cli.py`) to search seeds, replay a failure, write a JSON
   report with the full trace, and compare buggy vs fixed.
+- A **trace shrinker** (`shrink.py`): delta-debugging minimization that
+  reduces a failing 40-payment workload to the smallest reproducing
+  case (seed 2 shrinks 40 -> 1 payment). This works because every
+  payment's fault decisions come from its own seeded RNG, so removing
+  payments cannot change the fate of the ones that remain.
 
 ## Buggy vs fixed
 
@@ -36,7 +41,7 @@ Same workload, same faults, two implementations:
 Measured on this machine (500 seeds, 40 payments each):
 
 ```
-buggy: 168/500 seeds broke a rule
+buggy: 132/500 seeds broke a rule
 fixed:   0/500 seeds broke a rule
 ```
 
@@ -45,10 +50,11 @@ fixed:   0/500 seeds broke a rule
 ```bash
 python3 cli.py compare --seeds 500          # buggy vs fixed
 python3 cli.py search  --mode buggy --seeds 200
-python3 cli.py replay  --mode buggy --seed 0   # exact trace, twice
+python3 cli.py replay  --mode buggy --seed 2   # exact trace, twice
+python3 cli.py shrink  --mode buggy --seed 2   # 40 payments -> smallest case
 python3 cli.py run     --mode fixed --seed 42 --payments 60 --report report.json
 python3 demo.py                              # the original 1-node example
-python3 -m unittest test_time_machine test_cluster -v
+python3 -m unittest test_time_machine test_cluster test_shrink -v
 ```
 
 No dependencies. Python 3.10+.
@@ -57,10 +63,11 @@ No dependencies. Python 3.10+.
 
 1. `engine.py` -- deterministic scheduler, virtual time, trace hash.
 2. `cluster.py` -- 3-node ledger, quorum vs buggy mode, faults, WAL recovery.
-3. `cli.py` -- search / run / replay / compare, JSON reports.
-4. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
+3. `cli.py` -- search / run / replay / compare / shrink, JSON reports.
+4. `shrink.py` -- delta-debugging workload minimization.
+5. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
    single-node example: Ram has 1000, two payments of 700, balance -400.
-5. `test_cluster.py`, `test_time_machine.py` -- 10 tests, including
+6. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py` -- 16 tests, including
    fixed mode surviving 500 seeds and replay being bit-identical.
 
 ## Why this matters
@@ -68,7 +75,7 @@ No dependencies. Python 3.10+.
 Rare ordering bugs crash payment systems, double-charge customers, and
 corrupt databases in production -- and afterwards nobody can reproduce
 them. Deterministic simulation turns "it happened once, nobody knows
-why" into "seed 0, here is the exact moment it broke."
+why" into "seed 2, one payment, here is the exact moment it broke."
 
 ## Roadmap
 
@@ -77,4 +84,4 @@ why" into "seed 0, here is the exact moment it broke."
 - [x] Multi-node ledger with quorum commit
 - [ ] Coverage-guided seed search instead of blind seeds
 - [ ] SDK so a real service can run inside the machine
-- [ ] Shrink a failing trace to the smallest reproducing case
+- [x] Shrink a failing trace to the smallest reproducing case
