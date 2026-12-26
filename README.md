@@ -61,8 +61,9 @@ can be **replayed exactly**, event by event.
   same first failing seed for any worker count, proven by tests.
 - An **SDK** (`sdk.py`): your own Python service class runs as N
   replicas under the same faults, with invariants checked against
-  replicas + client history and seed search with exact replay (see
-  the SDK section below).
+  replicas + client history, seed search with exact replay, and a
+  coverage-guided hunt over mutated faults/workloads (see the SDK
+  section below).
 - A **trace shrinker** (`shrink.py`): delta-debugging minimization that
   reduces a failing 40-payment workload to the smallest reproducing
   case (seed 2 shrinks 40 -> 3 payments). This works because every
@@ -264,7 +265,7 @@ crash-restart faults from the seed, and checks your invariants against
 the final replicas plus the client-visible history.
 
 ```python
-from sdk import Machine, Op, search
+from sdk import Machine, Op, hunt, search
 
 class Counter:
     def __init__(self):
@@ -284,6 +285,8 @@ result = Machine(Counter, nodes=3, seed=0).run(workload, [no_lost_increments])
 found = search(Counter, workload, [no_lost_increments], seeds=200)
 if found.seed is not None:
     replay = found.replay()   # identical trace hash, guaranteed
+guided = hunt(Counter, workload, [no_lost_increments], budget=200)
+print(guided.failure_count, len(guided.features))  # failures, coverage
 ```
 
 The context gives handlers virtual time (`ctx.now()`), seeded
@@ -291,8 +294,13 @@ randomness (`ctx.rng(label)`), the operation's idempotency key
 (`ctx.request_id`), async replica messages (`ctx.send`), synchronous
 quorum RPC (`ctx.query`, raises `NodeUnavailable` when a peer is down,
 paused, partitioned away, or dropped), reachable-peer discovery
-(`ctx.reachable_peers()`), and local timers for gossip
-(`ctx.after(...)`, armed from an optional `on_start(ctx)` hook).
+(`ctx.reachable_peers()`), local timers for gossip
+(`ctx.after(...)`, armed from an optional `on_start(ctx)` hook), and
+coverage marks (`ctx.feature("lease-reclaimed")` -- name the
+interesting situations your service reaches; the machine also records
+automatic features for faults fired, drops/duplicates, query
+unavailability and its reason, crash/restart, snapshot/restore, and
+activity during a partition, all in `result.features`).
 Crash/restart restores a disk snapshot taken after every handler --
 deep copy of `__dict__` by default, or your own
 `snapshot()`/`restore(state)` to control what survives.
@@ -315,6 +323,39 @@ buggy: 199/200 seeds broke exactly-once    (claim = pop + in-memory ack;
 fixed:   0/200 seeds broke exactly-once    (quorum lease + expiry reclaim
                                             + idempotent completion record)
 ```
+
+`hunt(...)` is the coverage-guided search for services: a corpus of
+runs that discovered new features (or failed) is mutated -- new fault
+seed, fault probabilities/delays, fault toggles, ops retimed into the
+fault windows, duplicated ops (client retries), ops pinned to one
+node, bursts, spliced workloads. `blind_hunt(...)` is the unguided
+baseline over the same budget; both are deterministic, and a hunt
+failure replays exactly (`guided.replay()`). Resizing the cluster
+during mutation is opt-in (`node_choices=(3, 5)`) because services
+often hardcode their cluster size. Measured, budget 200, hunt seed 0:
+
+```
+counter buggy:  blind 200/200 failures, 21 features | hunt 200/200, 21
+counter fixed:  blind   0/200 failures, 23 features | hunt   0/200, 23
+kv buggy:       blind 186/200 failures, 21 features | hunt 188/200, 21
+kv fixed:       blind   0/200 failures, 21 features | hunt   0/200, 21
+queue buggy:    blind 199/200 failures, 22 features | hunt 198/200, 22
+queue fixed:    blind   0/200 failures, 27 features | hunt   0/200, 27
+```
+
+Honest reading: on these examples coverage saturates within the first
+seeds (the automatic features all fire quickly) and buggy failure
+rates sit near the ceiling, so the hunt does not beat blind on
+coverage here -- kv buggy +2 failures, queue buggy -1, counter tied.
+What the hunt does prove is the fixed services surviving 200 runs of
+*mutated* faults and workloads, a wider input space than sequential
+seeds. Coverage guidance earns its keep when a service marks rare
+paths with `ctx.feature(...)` that blind seeds seldom reach. The hunt
+also caught an example bug: the KV invariant assumed workload order
+was write order, so duplicated/retimed puts manufactured 37/200
+"stale reads" in the fixed store; the invariant now checks
+explainability by an acknowledged put, and versions are stamped by
+arrival time (blind numbers unchanged: buggy 186/200, fixed 0/200).
 
 Honest scope: this is single-process deterministic simulation of
 Python services written against this API -- the service must use
@@ -389,8 +430,10 @@ self-payment) are rejected before they reach the ledger in both modes.
    alternative-order search).
 8. `sdk.py` -- run your own Python service inside the machine:
    replicas, fault-injected message delivery, ctx (virtual time,
-   seeded RNG, send/query/timers), disk snapshot/restore on crash,
-   invariants over replicas + client history, seed search + replay.
+   seeded RNG, send/query/timers/feature marks), disk
+   snapshot/restore on crash, invariants over replicas + client
+   history, seed search + replay, coverage-guided hunt + blind
+   baseline over mutated faults/workloads.
    `example_counter.py` / `example_kv.py` / `example_queue.py`
    -- buggy vs fixed services
    with measured failure rates.
@@ -401,7 +444,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
    `test_results.py`, `test_nodes.py`, `test_report.py`,
    `test_profiles.py`, `test_queue.py`, `test_intensity.py`,
-   `test_serializability.py` -- 182 tests,
+   `test_serializability.py`, `test_sdk_hunt.py` -- 196 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -470,3 +513,6 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
       reads, ack seq order verified as a serialization, bounded
       alternative-order search (inconclusive stated, never guessed);
       caught a real fixed-mode seq-gap bug under brutal faults
+- [x] SDK coverage + hunt: `ctx.feature(...)` marks, automatic
+      features, coverage-guided hunt over mutated faults/workloads
+      with blind baseline; fixed examples 0/200 under hunt
