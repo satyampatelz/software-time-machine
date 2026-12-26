@@ -21,14 +21,18 @@ python3 cli.py compare --seeds 2000 --workers 4
 
 | mode  | seeds broke a rule | history violations | first failing seed |
 |-------|-------------------:|-------------------:|-------------------:|
-| buggy | **1768/2000 (88.4%)** | 1593/2000 (79.7%) | 0 |
+| buggy | **1853/2000 (92.7%)** | 1765/2000 (88.3%) | 0 |
 | fixed | **0/2000 (0%)** | 0/2000 (0%) | -- |
 
-Wall time 42.1s for 4000 runs (both modes), 95.0 runs/sec.
-For reference, the 500-seed subset of the same run is the long-standing
-headline: buggy 430/500 (86.0%), fixed 0/500. The 2000-seed buggy rate
-(88.4%) is close to the 500-seed rate, so the headline was not a
-small-sample fluke.
+Wall time 31.1s for 4000 runs (both modes) on the shared VM; wall
+times vary, counts do not. For reference, the 500-seed subset of the
+same run is the headline: buggy 455/500 (91.0%), fixed 0/500. The
+2000-seed buggy rate (92.7%) is close to the 500-seed rate, so the
+headline was not a small-sample fluke. These totals rose from
+1768/2000 (430/500) when the serializability checker landed: it
+judges a stricter property than the earlier history checks, so more
+buggy seeds are caught. The buggy system did not change; fixed
+stayed at 0.
 
 ## Failure-kind breakdown, buggy, 2000 seeds
 
@@ -38,32 +42,39 @@ python3 cli.py breakdown --mode fixed --seeds 2000 --workers 4   # all zero
 ```
 
 One seed can break several classes, so class seed counts overlap and
-do not sum to 1768. "Instances" counts every individual problem
+do not sum to 1853. "Instances" counts every individual problem
 reported (e.g. one seed can double-apply several payments).
 
 | failure class | seeds | % of seeds | % of failing | instances | first seed |
 |---------------|------:|-----------:|-------------:|----------:|-----------:|
-| history:read-your-writes | 1427 | 71.3% | 80.7% | 4191 | 0 |
-| expired-committed | 754 | 37.7% | 42.6% | 1248 | 0 |
-| convergence | 735 | 36.8% | 41.6% | 735 | 1 |
-| double-apply | 500 | 25.0% | 28.3% | 910 | 2 |
-| history:phantom-commit | 500 | 25.0% | 28.3% | 574 | 2 |
-| wal-checksum-corruption | 368 | 18.4% | 20.8% | 368 | 1 |
-| history:read-consistency | 330 | 16.5% | 18.7% | 429 | 1 |
-| history:monotonic-reads | 125 | 6.2% | 7.1% | 131 | 25 |
+| history:serializability | 1673 | 83.7% | 90.3% | 1673 | 0 |
+| history:read-your-writes | 1427 | 71.3% | 77.0% | 4191 | 0 |
+| expired-committed | 754 | 37.7% | 40.7% | 1248 | 0 |
+| convergence | 735 | 36.8% | 39.7% | 735 | 1 |
+| double-apply | 500 | 25.0% | 27.0% | 910 | 2 |
+| history:phantom-commit | 500 | 25.0% | 27.0% | 574 | 2 |
+| wal-checksum-corruption | 368 | 18.4% | 19.9% | 368 | 1 |
+| history:read-consistency | 330 | 16.5% | 17.8% | 429 | 1 |
+| history:monotonic-reads | 125 | 6.2% | 6.7% | 131 | 25 |
 | negative-balance | 0 | 0% | 0% | 0 | -- |
 | money-conservation | 0 | 0% | 0% | 0 | -- |
 | history:ack-honesty | 0 | 0% | 0% | 0 | -- |
 
-Wall time 30.2s (66.3 runs/sec) buggy, 22.2s (90.0 runs/sec) fixed;
-the spread is shared-VM noise, not a mode difference to read into.
+Wall time 17.2s buggy, 11.2s fixed on the shared VM (buggy runs
+also pay for the bounded serializability search on most seeds; fixed
+takes the seq-order fast path). Wall times vary run to run.
 
 Reading the table honestly:
 
-- The dominant buggy failure is customer-visible: in 71.3% of seeds a
-  customer is told a payment committed and then reads a balance that
-  does not reflect it. Ledger-internal damage (convergence,
-  double-apply, corruption replayed) is less frequent but common.
+- The dominant buggy failure is customer-visible, and the strongest
+  checker sees the most of it: in 83.7% of seeds no total order
+  consistent with the ack seqs explains the balances customers were
+  shown (serializability). On the 500-seed subset the bounded search
+  split that class honestly: 379 seeds where no total order explains
+  the history at all, 25 where another order does (the seq numbering
+  lied), 5 inconclusive at the 5000-step cap. Read-your-writes alone
+  fires in 71.3%. Ledger-internal damage (convergence, double-apply,
+  corruption replayed) is less frequent but common.
 - Three classes never fired in 2000 buggy seeds. That is a property
   of this workload, not proof those bugs are impossible: starting
   balances (10000) are large next to payment amounts, so accounts
@@ -84,21 +95,21 @@ python3 cli.py hunt --mode fixed --budget 500
 
 | search | mode | budget (runs) | failures | feature coverage |
 |--------|------|--------------:|---------:|-----------------:|
-| hunt (guided) | buggy | 1000 | **944** | **47/60** |
-| blind sequential | buggy | 1000 | 866 | 44/60 |
+| hunt (guided) | buggy | 1000 | **949** | **47/60** |
+| blind sequential | buggy | 1000 | 910 | 44/60 |
 | hunt (guided) | fixed | 500 | **0** | 37/60 |
 
 Features only the hunt reached (buggy): `duplicate-payment-received`,
-`insufficient-reject`, `negative-balance`. Wall time 75.2s for the
-buggy hunt+blind pair (2000 sequential runs, 26.6 runs/sec), 7.9s
-for the fixed hunt (63.2 runs/sec).
+`insufficient-reject`, `negative-balance`. Wall time 32.0s for the
+buggy hunt+blind pair (2000 sequential runs), 4.1s for the fixed
+hunt, on the shared VM.
 
 Caveat, stated plainly: the hunt searches a wider input space than
 blind search -- mutated workloads, not just standard seeds at
 40 payments. That is exactly what coverage guidance is for, but it
-means "944 vs 866" is not a same-inputs race; the coverage gap
+means "949 vs 910" is not a same-inputs race; the coverage gap
 (47 vs 44 of 60 features) is the cleaner claim. At budget 200 the
-hunt won coverage but not failure count (175 vs 182); at budget 1000
+hunt won coverage but not failure count (183 vs 190); at budget 1000
 it wins both.
 
 ## What "fixed 0/2000" does and does not prove
@@ -134,7 +145,7 @@ Does not prove:
 - That the invariant set is complete. The checker judges the rules
   it knows; a bug that breaks an unlisted rule passes silently.
 
-The honest one-line summary: **the buggy design breaks in 88.4% of
+The honest one-line summary: **the buggy design breaks in 92.7% of
 simulated worlds and the fixed design in 0 of 2000, under a fault
 model harsh enough to break the buggy one almost every time.** That
 is strong evidence the fixes address the modelled failure modes --
@@ -150,9 +161,9 @@ python3 cli.py compare --seeds 500 --workers 4 --nodes 7  # quorum 4
 
 | nodes | quorum | buggy broke a rule | buggy history | fixed broke a rule |
 |------:|-------:|-------------------:|--------------:|-------------------:|
-| 3 | 2 | 430/500 (86.0%) | 387/500 | **0/500** |
-| 5 | 3 | 440/500 (88.0%) | 403/500 | **0/500** |
-| 7 | 4 | 459/500 (91.8%) | 411/500 | **0/500** |
+| 3 | 2 | 455/500 (91.0%) | 430/500 | **0/500** |
+| 5 | 3 | 458/500 (91.6%) | 435/500 | **0/500** |
+| 7 | 4 | 478/500 (95.6%) | 453/500 | **0/500** |
 
 The partition fault cuts off a seed-chosen minority subset (smaller
 than a quorum), so the majority side can still commit in fixed mode
@@ -160,16 +171,20 @@ and the minority side provably cannot -- pinned by a targeted test at
 5 nodes. Buggy gets *worse* as the cluster grows: more replicas means
 more stale single-replica reads and more chances for a payment acked
 on one node to be missing from the replica a customer reads. Fixed
-stays at zero at every size. Default 3-node runs are bit-identical to
-before the generalization (same trace hashes, same 430/500), pinned
-by regression tests in `test_nodes.py`.
+stays at zero at every size. Default 3-node trace hashes are
+bit-identical to before the generalization (pinned by regression
+tests in `test_nodes.py`); the failure totals moved only because
+the serializability checker is stricter than the checks before it.
 
 Degenerate sizes, measured honestly: `--nodes 4` (quorum 3, same as 5
--- even sizes waste a node) gives buggy 87/100, fixed 0/100.
+-- even sizes waste a node) gives buggy 93/100, fixed 0/100.
 `--nodes 1` (quorum 1, partition impossible) gives buggy 112/200 and
-fixed 19/200 -- every fixed failure is a disk-corruption seed: with
+fixed 3/200 -- every fixed failure is a disk-corruption seed: with
 one node there is no replica to recover a corrupted WAL entry from,
-so an acked payment can be lost. With corruption disabled, fixed
+so an acked payment can be lost. It was 19/200 before the seq-gap
+guard: most losses now leave a detectable seq gap and reject safely
+instead, and the remaining 3 lose the highest-seq entry, which
+leaves no gap to detect. With corruption disabled, fixed
 single-node is 0/200. That is exactly the failure replication exists
 to prevent; nodes=1 is a sanity mode, not a safe deployment.
 
@@ -186,16 +201,17 @@ python3 cli.py breakdown --mode buggy --seeds 500 --workers 4 --profile hot-acco
 
 Same fault model, same invariants, same client reads; only the
 payment shape changes. `uniform` is the original workload and is
-bit-identical to before profiles existed (same trace hashes, same
-430/500 -- pinned by regression tests in `test_profiles.py`).
+bit-identical to before profiles existed (same trace hashes --
+pinned by regression tests in `test_profiles.py`; failure totals
+moved only because the serializability checker is stricter).
 
 | profile | shape | buggy broke a rule | buggy history | fixed |
 |---------|-------|-------------------:|--------------:|------:|
-| uniform | amounts 100-700, times 0-400ms | 430/500 (86.0%) | 387/500 | **0/500** |
-| bursty | bursts of 8 within ~5ms | 434/500 (86.8%) | 398/500 | **0/500** |
-| hot-account | ~80% touch one draining account | 466/500 (93.2%) | 366/500 | **0/500** |
-| chain | A->B->C->..., 3000-5000, 10ms apart | 441/500 (88.2%) | 402/500 | **0/500** |
-| whale | ~15% payments of 6000-12000 | 434/500 (86.8%) | 377/500 | **0/500** |
+| uniform | amounts 100-700, times 0-400ms | 455/500 (91.0%) | 430/500 | **0/500** |
+| bursty | bursts of 8 within ~5ms | 449/500 (89.8%) | 423/500 | **0/500** |
+| hot-account | ~80% touch one draining account | 478/500 (95.6%) | 424/500 | **0/500** |
+| chain | A->B->C->..., 3000-5000, 10ms apart | 464/500 (92.8%) | 439/500 | **0/500** |
+| whale | ~15% payments of 6000-12000 | 455/500 (91.0%) | 417/500 | **0/500** |
 
 Fixed is 0/500 under every shape: quorum commit with atomic
 check-and-debit does not care how contention is shaped, which is the
@@ -230,8 +246,9 @@ python3 cli.py compare --seeds 500 --workers 4 --intensity brutal
 
 Same workload, same invariants; only fault severity changes.
 `normal` is the original fault model and is bit-identical to before
-intensities existed (same trace hashes, same 430/500 -- pinned by
-regression tests in `test_intensity.py`). The same labelled RNG
+intensities existed (same trace hashes -- pinned by regression tests
+in `test_intensity.py`; failure totals moved only because the
+serializability checker is stricter). The same labelled RNG
 streams are drawn in the same order at every level; only thresholds
 and ranges change, so fault occurrence is monotone per seed (a fault
 that fires at `mild` fires at `brutal` for that seed).
@@ -254,9 +271,9 @@ duplicate delivery 0.2% / 1% / 5%, transit slow tail 1% / 5% / 20%.
 
 | intensity | buggy broke a rule | buggy history | fixed | fixed avg committed /40 | fixed avg rejected /40 |
 |-----------|-------------------:|--------------:|------:|------------------------:|-----------------------:|
-| mild | 201/500 (40.2%) | 195/500 | **0/500** | 37.8 | 2.2 |
-| normal | 430/500 (86.0%) | 387/500 | **0/500** | 23.3 | 16.7 |
-| brutal | 454/500 (90.8%) | 417/500 | **0/500** | 7.1 | 32.9 |
+| mild | 260/500 (52.0%) | 254/500 | **0/500** | 37.8 | 2.2 |
+| normal | 455/500 (91.0%) | 430/500 | **0/500** | 23.3 | 16.7 |
+| brutal | 463/500 (92.6%) | 437/500 | **0/500** | 7.1 | 32.9 |
 
 (The committed/rejected averages are the mean of the verdict counts
 over the same 500 fixed seeds; `compare` prints the failure counts,
@@ -268,12 +285,16 @@ brutal faults a majority is often unavailable (long partition +
 crash + freeze overlapping) and the synced-clock bound is wide, so
 fixed mode safely rejects most payments -- no quorum, or expiry
 uncertain -- committing only ~7 of 40 per seed. It never commits
-unsafely to stay available: 0/500 safety or history violations.
+unsafely to stay available: 0/500 safety or history violations --
+including serializability, after the seq-gap guard the checker
+itself provoked (brutal seed 145: a quorum read had answered a
+balance omitting a committed payment whose only quorum copy was
+disk-corrupted; fixed now rejects safely on a seq gap instead).
 That is the correct trade for a payment ledger, and the table puts
 a number on its price. Buggy mode, which never rejects for safety,
-commits more and breaks a rule in 454/500 seeds.
+commits more and breaks a rule in 463/500 seeds.
 
 Even at `mild` -- faults in only ~30% of seeds, small skew, rare
-corruption -- buggy breaks a rule in 201/500 seeds, almost all of
-them history violations (195/500): a single stale replica answering
+corruption -- buggy breaks a rule in 260/500 seeds, almost all of
+them history violations (254/500): a single stale replica answering
 a balance read is enough, no dramatic fault required.

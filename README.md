@@ -39,11 +39,19 @@ can be **replayed exactly**, event by event.
   time, by committed-seq watermark), no phantom commits (acked
   committed = in the final set exactly once; acked rejected/lost =
   never appears), ack honesty (a committed ack carries the commit
-  seq assigned before it was sent), and read consistency (the balance
-  shown matches the state the node claimed to reflect). This is
-  linearizability-style checking of those real-time properties, not
-  a full linearizability proof. Buggy reads hit a single possibly
-  stale replica; fixed reads are quorum reads with WAL catch-up.
+  seq assigned before it was sent), read consistency (the balance
+  shown matches the state the node claimed to reflect), and
+  **serializability**: a single total order of committed payments and
+  reads, extending real-time order, must explain every balance as a
+  prefix of that order -- and the ack seq order itself must be such
+  an order, because the seq is the system's own claim of one. The seq
+  order is checked directly; if it fails, a bounded search (5000-step
+  cap, inconclusive reported as inconclusive) decides whether any
+  other order explains the history. Buggy reads hit a single possibly
+  stale replica; fixed reads are quorum reads with WAL catch-up, and
+  reject safely if the quorum union has a seq gap (its only copy of a
+  committed entry was the disk-corrupted one -- a real fixed-mode bug
+  this checker caught under brutal faults, seed 145).
 - A **CLI** (`cli.py`) to search seeds, replay a failure, write a JSON
   report with the full trace or a standalone HTML report of one run,
   and compare buggy vs fixed.
@@ -110,37 +118,39 @@ Same workload, same faults, two implementations:
   quorum's time interval (commit only when even the latest possible
   true time is before the deadline), and every WAL entry carries a
   checksum verified on restart -- corrupted entries are quarantined
-  and recovered from peers.
+  and recovered from peers. If a quorum's WAL union has a seq gap
+  (its only copy of a committed entry was corrupted), reads and
+  payments reject safely rather than decide from incomplete state.
 
 Measured on this machine (40 payments each; full tables, failure-kind
 breakdown, hunt-vs-blind at budget 1000, and what the numbers do and
 do not prove are in [RESULTS.md](RESULTS.md)):
 
 ```
-500 seeds:   buggy 430/500 broke a rule (history violations: 387/500)
+500 seeds:   buggy 455/500 broke a rule (history violations: 430/500)
              fixed   0/500
-2000 seeds:  buggy 1768/2000 broke a rule (88.4%, history: 1593/2000)
+2000 seeds:  buggy 1853/2000 broke a rule (92.7%, history: 1765/2000)
              fixed    0/2000
-500 seeds, 5 nodes:  buggy 440/500 (history: 403/500), fixed 0/500
-500 seeds, 7 nodes:  buggy 459/500 (history: 411/500), fixed 0/500
+500 seeds, 5 nodes:  buggy 458/500 (history: 435/500), fixed 0/500
+500 seeds, 7 nodes:  buggy 478/500 (history: 453/500), fixed 0/500
 ```
 
 Workload profiles, 500 seeds each, 3 nodes (full table in RESULTS.md):
 
 ```
-uniform:     buggy 430/500 (history: 387/500), fixed 0/500
-bursty:      buggy 434/500 (history: 398/500), fixed 0/500
-hot-account: buggy 466/500 (history: 366/500), fixed 0/500
-chain:       buggy 441/500 (history: 402/500), fixed 0/500
-whale:       buggy 434/500 (history: 377/500), fixed 0/500
+uniform:     buggy 455/500 (history: 430/500), fixed 0/500
+bursty:      buggy 449/500 (history: 423/500), fixed 0/500
+hot-account: buggy 478/500 (history: 424/500), fixed 0/500
+chain:       buggy 464/500 (history: 439/500), fixed 0/500
+whale:       buggy 455/500 (history: 417/500), fixed 0/500
 ```
 
 Fault intensity, 500 seeds each, 3 nodes (full table in RESULTS.md):
 
 ```
-mild:   buggy 201/500 (history: 195/500), fixed 0/500
-normal: buggy 430/500 (history: 387/500), fixed 0/500
-brutal: buggy 454/500 (history: 417/500), fixed 0/500
+mild:   buggy 260/500 (history: 254/500), fixed 0/500
+normal: buggy 455/500 (history: 430/500), fixed 0/500
+brutal: buggy 463/500 (history: 437/500), fixed 0/500
 ```
 
 Fixed is clean at every intensity -- safety holds even when brutal
@@ -161,11 +171,18 @@ exactly the contention shape the uniform workload cannot produce.
 History violations are most of the buggy total: a system that acks a
 payment on one node and then answers balance reads from any single
 replica will show the customer a balance that does not reflect their
-own committed payment in most seeds (387/500), even with anti-entropy
-gossip repairing replicas every 100ms -- the partition, pause, and
-crash windows are enough. (Buggy totals rose from the previous
-batch's 294/500 because the history checker judges a new thing: what
-the customer saw, not just what the servers ended with.)
+own committed payment in most seeds (read-your-writes alone:
+345/500), even with anti-entropy gossip repairing replicas every
+100ms -- the partition, pause, and crash windows are enough. The
+single biggest class is now serializability (409/500 seeds): no total
+order consistent with the ack seqs explains the balances customers
+were shown; in 379 of those seeds no total order explains the history
+at all, in 25 another order does (the seq numbering lied), and in 5
+the bounded search was inconclusive. (Buggy totals rose from
+430/500 to 455/500 when the serializability checker landed, because
+it judges a stricter thing than the earlier history properties --
+cross-client stale reads included. The buggy system did not get
+worse; the checker got stronger. Fixed stayed at 0/500.)
 
 Hunt vs blind search, same budget of 200 cluster runs, buggy mode
 (hunt searches a wider input space -- mutated workloads, not just
@@ -173,14 +190,14 @@ standard ones -- which is exactly the point of coverage guidance, and
 is stated here so the comparison is honest):
 
 ```
-blind sequential:  182 failures, 44/60 features
-hunt (guided):     175 failures, 47/60 features
+blind sequential:  190 failures, 44/60 features
+hunt (guided):     183 failures, 47/60 features
 ```
 
 Features only the hunt reached: `duplicate-payment-received`,
 `insufficient-reject`, `negative-balance`. The hunt now wins on
 coverage but not on failure count, and that is stated plainly:
-history violations make even blind search fail ~90% of seeds, near
+history violations make even blind search fail ~95% of seeds, near
 the ceiling, so failure count no longer discriminates -- coverage
 does. In fixed mode the hunt found 0 failures in 200 runs at 35/60
 feature coverage.
@@ -193,12 +210,16 @@ build VM (4 vCPUs, shared/throttled -- numbers vary run to run):
 
 ```
 workers  seeds/sec  events/sec  speedup
-      1       58        6000    1.00x
-      2       73        7600    1.17x
-      4       77        8000    1.39x
+      1       94        9800    1.00x
+      2      111       11500    1.32x
+      4      104       10900    1.11x
 ```
 
-Honest reading: this VM's CPUs are shared, so parallel speedup here
+These timings include the serializability checker on every run:
+fixed mode takes its fast path (the seq order is a valid
+serialization, checked directly), buggy mode usually runs the
+bounded alternative-order search as well. Honest reading: this VM's
+CPUs are shared, so parallel speedup here
 is well below the worker count (observed 1.0x-1.6x across runs); the
 parallel code itself adds no synchronization -- seeds are independent
 -- so dedicated cores should scale much closer to linear. That last
@@ -364,7 +385,8 @@ self-payment) are rejected before they reach the ledger in both modes.
 6. `hunt.py` -- coverage-guided corpus + workload mutations.
 7. `history.py` -- client-visible history recording + checker
    (read-your-writes, monotonic reads, phantom commits, ack honesty,
-   read consistency).
+   read consistency, serializability total-order check with bounded
+   alternative-order search).
 8. `sdk.py` -- run your own Python service inside the machine:
    replicas, fault-injected message delivery, ctx (virtual time,
    seeded RNG, send/query/timers), disk snapshot/restore on crash,
@@ -378,8 +400,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_hunt.py`, `test_faults.py`, `test_history.py`,
    `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
    `test_results.py`, `test_nodes.py`, `test_report.py`,
-   `test_profiles.py`, `test_queue.py`, `test_intensity.py` --
-   167 tests,
+   `test_profiles.py`, `test_queue.py`, `test_intensity.py`,
+   `test_serializability.py` -- 182 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -444,3 +466,7 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
 - [x] Fault intensity levels (`--intensity`): mild / normal / brutal,
       fixed 0/500 at every level (brutal costs liveness, not safety),
       normal bit-identical
+- [x] Serializability checker: total order over committed payments +
+      reads, ack seq order verified as a serialization, bounded
+      alternative-order search (inconclusive stated, never guessed);
+      caught a real fixed-mode seq-gap bug under brutal faults
