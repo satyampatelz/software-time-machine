@@ -24,6 +24,40 @@ ACCOUNTS = ["ram", "asha", "vikram", "priya", "kabir"]
 START_BALANCE = 10000
 
 
+@dataclass(frozen=True)
+class Payment:
+    """One workload item. A workload is a plain list of these, so the
+    shrinker can replay any subset of it unchanged."""
+
+    payment_id: str
+    sender: str
+    receiver: str
+    amount: int
+    node_id: int
+    at_ms: int
+
+
+def generate_workload(seed: int, payments: int) -> list[Payment]:
+    """The workload for a seed, from its own RNG stream.
+
+    Generated once and then treated as data: removing payments from the
+    list (shrinking) never regenerates or alters the remaining ones.
+    """
+    rng = Engine(seed).rng_for("workload")
+    workload = []
+    for i in range(payments):
+        sender, receiver = rng.sample(ACCOUNTS, 2)
+        workload.append(Payment(
+            payment_id=f"pay-{i}",
+            sender=sender,
+            receiver=receiver,
+            amount=rng.choice([100, 200, 300, 400, 500, 700]),
+            node_id=rng.randrange(3),
+            at_ms=rng.randint(0, 400),
+        ))
+    return workload
+
+
 @dataclass
 class Entry:
     seq: int
@@ -74,7 +108,8 @@ class Node:
 
 
 class Cluster:
-    def __init__(self, seed: int, mode: str, payments: int = 40) -> None:
+    def __init__(self, seed: int, mode: str, payments: int = 40,
+                 workload: list[Payment] | None = None) -> None:
         assert mode in ("buggy", "fixed")
         self.mode = mode
         self.fixed = mode == "fixed"
@@ -86,7 +121,11 @@ class Cluster:
         self._seq = 0
         self.committed: dict[str, Entry] = {}
         self.rejected = 0
-        self._build_workload(payments)
+        # An explicit workload (e.g. a shrunk subset) is replayed as-is;
+        # otherwise the seed's standard workload is generated.
+        self.workload = (list(workload) if workload is not None
+                         else generate_workload(seed, payments))
+        self._build_workload()
         self._build_faults()
 
     # -- topology ------------------------------------------------------
@@ -102,22 +141,20 @@ class Cluster:
         return out
 
     # -- workload ------------------------------------------------------
-    def _build_workload(self, payments: int) -> None:
-        rng = self.engine.rng
-        for i in range(payments):
-            sender, receiver = rng.sample(ACCOUNTS, 2)
-            amount = rng.choice([100, 200, 300, 400, 500, 700])
-            node_id = rng.randrange(3)
-            at = rng.randint(0, 400)
-            pid = f"pay-{i}"
+    def _build_workload(self) -> None:
+        for p in self.workload:
             self.engine.schedule(
-                at, f"client->{node_id} {pid} {sender}->{receiver} {amount}",
-                lambda pid=pid, s=sender, r=receiver, a=amount, n=node_id:
-                self._receive(pid, s, r, a, n),
+                p.at_ms,
+                f"client->{p.node_id} {p.payment_id} "
+                f"{p.sender}->{p.receiver} {p.amount}",
+                lambda p=p: self._receive(
+                    p.payment_id, p.sender, p.receiver, p.amount, p.node_id),
             )
 
     def _build_faults(self) -> None:
-        rng = self.engine.rng
+        # Fault schedule has its own RNG stream: it depends only on the
+        # seed, never on how many payments the workload contains.
+        rng = self.engine.rng_for("faults")
         # Partition: one node cut off, then the network heals.
         cut = rng.randrange(3)
         start, heal = rng.randint(50, 150), rng.randint(300, 450)
@@ -178,36 +215,45 @@ class Cluster:
         if node.balances[sender] < amount:
             self.rejected += 1
             return f"rejected, local balance {node.balances[sender]} < {amount}"
-        delay = self.engine.rng.randint(0, 30)
+        # This payment's own RNG: its delay/duplicate fate is decided by
+        # (seed, payment_id) alone, so shrinking other payments out of
+        # the workload cannot change what happens to this one.
+        rng = self.engine.rng_for(f"payment:{pid}")
+        delay = rng.randint(0, 30)
         self.engine.after(
             delay, f"node {node.node_id} debits {pid}",
-            lambda: self._buggy_apply(pid, sender, receiver, amount, node),
+            lambda: self._buggy_apply(pid, sender, receiver, amount, node, 0),
         )
         # The network may also deliver this payment a second time.
-        if self.engine.rng.random() < 0.01:
+        if rng.random() < 0.01:
             self.engine.stats["duplicated"] += 1
             self.engine.after(
-                delay + self.engine.rng.randint(1, 20),
+                delay + rng.randint(1, 20),
                 f"node {node.node_id} debits {pid} (duplicate delivery)",
-                lambda: self._buggy_apply(pid, sender, receiver, amount, node),
+                lambda: self._buggy_apply(pid, sender, receiver, amount, node, 1),
             )
         return f"approved on local balance {node.balances[sender]}, debit in {delay}ms"
 
-    def _buggy_apply(self, pid, sender, receiver, amount, node) -> str:
+    def _buggy_apply(self, pid, sender, receiver, amount, node,
+                     apply_index: int) -> str:
         if not node.alive:
             return f"node {node.node_id} down, debit lost"
         self._seq += 1
         entry = Entry(self._seq, pid, sender, receiver, amount)
         self.committed.setdefault(pid, entry)
         result = node.apply(entry, idempotent=False)
-        # Best-effort replication: messages can be dropped.
+        # Best-effort replication: messages can be dropped. Each
+        # (payment, apply, peer) decision has its own RNG, so which
+        # peers happen to be reachable cannot shift another peer's fate.
         for peer in self.reachable(node.node_id):
             if peer is node:
                 continue
-            if self.engine.rng.random() < 0.25:
+            rng = self.engine.rng_for(
+                f"payment:{pid}:apply:{apply_index}:replicate:{peer.node_id}")
+            if rng.random() < 0.25:
                 self.engine.stats["dropped"] += 1
                 continue
-            delay = self.engine.rng.randint(0, 40)
+            delay = rng.randint(0, 40)
             self.engine.after(
                 delay, f"replicate {pid} -> node {peer.node_id}",
                 lambda peer=peer, entry=entry: (
