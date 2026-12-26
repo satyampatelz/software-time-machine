@@ -288,6 +288,18 @@ class CliValidationTests(unittest.TestCase):
             self.assertIn("error", err)
             self.assertNotIn("Traceback", err)
 
+    def test_version_flag_matches_pyproject(self) -> None:
+        import pathlib
+        import re
+        code, out, _err = self.run_cli(["--version"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), f"cli.py {cli.__version__}")
+        pyproject = pathlib.Path(__file__).with_name(
+            "pyproject.toml").read_text()
+        match = re.search(r'^version = "([^"]+)"', pyproject, re.M)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), cli.__version__)
+
     def test_any_seed_int_is_ok(self) -> None:
         code, out, _err = self.run_cli(
             ["run", "--mode", "fixed", "--seed", "-7", "--payments", "0"])
