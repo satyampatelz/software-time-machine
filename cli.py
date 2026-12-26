@@ -11,6 +11,7 @@ Examples:
   python3 cli.py shrink --mode buggy --seed 0 --payments 40
   python3 cli.py hunt   --mode buggy --budget 200 --compare
   python3 cli.py breakdown --mode buggy --seeds 2000 --workers 4
+  python3 cli.py compare --seeds 500 --nodes 5   (also 7; quorum=majority)
 """
 
 from __future__ import annotations
@@ -47,7 +48,8 @@ def _positive_int(text: str) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    cluster = Cluster(args.seed, args.mode, payments=args.payments)
+    cluster = Cluster(args.seed, args.mode, payments=args.payments,
+                      nodes=args.nodes)
     verdict = cluster.run()
     if args.trace:
         print("\n".join(cluster.engine.trace))
@@ -78,7 +80,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         history_failures = 0
         searched = 0
         for seed in range(args.seeds):
-            verdict = Cluster(seed, args.mode, payments=args.payments).run()
+            verdict = Cluster(seed, args.mode, payments=args.payments,
+                              nodes=args.nodes).run()
             searched += 1
             if verdict["history_problems"]:
                 history_failures += 1
@@ -93,14 +96,14 @@ def cmd_search(args: argparse.Namespace) -> int:
         # failures sequential search would find first.
         result = evaluate_seeds(range(args.seeds), args.mode,
                                 payments=args.payments,
-                                workers=args.workers)
+                                workers=args.workers, nodes=args.nodes)
         searched = result["total"]
         history_failures = result["history_failures"]
         total_failures = result["failures"]
         failures = [(seed, result["first_problems"][seed])
                     for seed in result["failure_seeds"][:args.show]]
     span = f"0..{searched - 1}" if searched else "none"
-    print(f"mode={args.mode} searched {searched} seeds "
+    print(f"mode={args.mode} nodes={args.nodes} searched {searched} seeds "
           f"({span}), failures shown: {len(failures)}"
           + (f" of {total_failures} total" if total_failures is not None
              else "")
@@ -108,14 +111,15 @@ def cmd_search(args: argparse.Namespace) -> int:
     for seed, problem in failures:
         print(f"  seed {seed}: {problem}")
         print(f"    replay: python3 cli.py replay --mode {args.mode} "
-              f"--seed {seed}")
+              f"--seed {seed} --nodes {args.nodes}")
     return 0
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
     hashes = []
     for attempt in (1, 2):
-        cluster = Cluster(args.seed, args.mode, payments=args.payments)
+        cluster = Cluster(args.seed, args.mode, payments=args.payments,
+                          nodes=args.nodes)
         verdict = cluster.run()
         hashes.append(verdict["trace_hash"])
         if attempt == 1:
@@ -128,7 +132,8 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 def cmd_compare(args: argparse.Namespace) -> int:
     results = compare_modes(args.seeds, payments=args.payments,
-                            workers=args.workers)
+                            workers=args.workers, nodes=args.nodes)
+    print(f"nodes={args.nodes} (quorum {args.nodes // 2 + 1})")
     for mode in ("buggy", "fixed"):
         r = results[mode]
         print(f"{mode:>5}: {r['failures']}/{args.seeds} seeds broke a rule "
@@ -143,7 +148,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     if args.workers:
         worker_counts = [int(w) for w in args.workers.split(",") if w]
     rows = bench(seeds=args.seeds, payments=args.payments,
-                 worker_counts=worker_counts)
+                 worker_counts=worker_counts, nodes=args.nodes)
     print(f"bench: {args.seeds} seeds/mode x 2 modes, "
           f"{args.payments} payments/run, "
           f"{os.cpu_count()} CPUs on this machine "
@@ -161,9 +166,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_shrink(args: argparse.Namespace) -> int:
-    result = shrink(args.seed, args.mode, payments=args.payments)
+    result = shrink(args.seed, args.mode, payments=args.payments,
+                    nodes=args.nodes)
     verdict = result["verdict"]
-    print(f"mode={args.mode} seed={args.seed}")
+    print(f"mode={args.mode} seed={args.seed} nodes={args.nodes}")
     print(f"original workload: {result['original_size']} payments")
     if verdict["ok"]:
         print("no rule broken -- nothing to shrink")
@@ -182,9 +188,9 @@ def cmd_shrink(args: argparse.Namespace) -> int:
 
 def cmd_hunt(args: argparse.Namespace) -> int:
     result = hunt(args.mode, args.budget, payments=args.payments,
-                  hunt_seed=args.hunt_seed)
+                  hunt_seed=args.hunt_seed, nodes=args.nodes)
     print(f"hunt mode={args.mode} budget={args.budget} "
-          f"hunt-seed={args.hunt_seed}")
+          f"hunt-seed={args.hunt_seed} nodes={args.nodes}")
     print(f"runs tried:      {result['seeds_tried']}")
     print(f"failures found:  {len(result['failures'])}")
     for failure in result["failures"][:args.show]:
@@ -197,7 +203,7 @@ def cmd_hunt(args: argparse.Namespace) -> int:
     print(f"corpus size:     {result['corpus_size']}")
     if args.compare:
         blind = blind_search(args.mode, args.budget,
-                             payments=args.payments)
+                             payments=args.payments, nodes=args.nodes)
         print(f"\nblind sequential, same budget {args.budget}:")
         print(f"failures found:  {len(blind['failures'])}")
         print(f"feature coverage: {len(blind['features'])}/{len(FEATURES)}")
@@ -209,7 +215,8 @@ def cmd_hunt(args: argparse.Namespace) -> int:
 
 def cmd_breakdown(args: argparse.Namespace) -> int:
     result = breakdown(args.seeds, mode=args.mode,
-                       payments=args.payments, workers=args.workers)
+                       payments=args.payments, workers=args.workers,
+                       nodes=args.nodes)
     print(format_breakdown(result))
     return 0
 
@@ -221,6 +228,11 @@ def main() -> int:
     def common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--mode", choices=["buggy", "fixed"], default="buggy")
         p.add_argument("--payments", type=_non_negative_int, default=40)
+        p.add_argument("--nodes", type=_positive_int, default=3,
+                       help="cluster size (default 3; quorum is a "
+                            "majority, floor(N/2)+1 -- even sizes are "
+                            "allowed but waste a node, e.g. 4 nodes "
+                            "still need a quorum of 3 like 5)")
 
     p = sub.add_parser("run", help="run one seed")
     common(p)
@@ -266,6 +278,9 @@ def main() -> int:
     p.add_argument("--workers", type=_positive_int, default=None,
                    help="parallel workers (default: CPU count; "
                         "results identical for any worker count)")
+    p.add_argument("--nodes", type=_positive_int, default=3,
+                   help="cluster size (default 3; quorum=majority; "
+                        "even sizes waste a node)")
     p.set_defaults(fn=cmd_compare)
 
     p = sub.add_parser("bench",
@@ -276,6 +291,8 @@ def main() -> int:
     p.add_argument("--workers", default=None,
                    help="comma list, e.g. 1,2,4 "
                         "(default: 1,2,4,... up to CPU count)")
+    p.add_argument("--nodes", type=_positive_int, default=3,
+                   help="cluster size (default 3; quorum=majority)")
     p.set_defaults(fn=cmd_bench)
 
     p = sub.add_parser("breakdown",
