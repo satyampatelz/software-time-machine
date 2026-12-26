@@ -20,7 +20,15 @@ Faults injected from the seed: network delay, message drop, duplicate
 delivery, a network partition that later heals, node crash/restart,
 clock skew, a long node pause (GC-style freeze; messages queue and
 burst out on wake), and disk corruption of one WAL entry just before
-the crash.
+the crash. Replicas run periodic anti-entropy gossip, so staleness is
+a window, not a permanent state.
+
+Clients also read balances, interleaved with payments. Every request
+and read is recorded in a client-visible history (history.py) and
+checked in the verdict: read-your-writes, monotonic reads, no phantom
+commits, ack honesty, read consistency. Buggy reads answer from a
+single possibly stale replica; fixed reads are quorum reads with WAL
+catch-up, so a committed payment can never be missing from the answer.
 """
 
 from __future__ import annotations
@@ -30,6 +38,8 @@ from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from engine import Engine
+from history import (HistoryEntry, PaymentHistory, ReadHistory,
+                     check_history)
 
 ACCOUNTS = ["ram", "asha", "vikram", "priya", "kabir"]
 START_BALANCE = 10000
@@ -74,6 +84,9 @@ FEATURES = frozenset({
     "disk-corruption", "corruption-noop",
     "checksum-mismatch-detected", "corruption-recovered-from-peers",
     "corruption-replayed",
+    # B4 client history: balance reads and what the customer saw.
+    "balance-read", "quorum-read", "stale-read", "read-rejected",
+    "history-violation", "anti-entropy-gossip",
 })
 
 
@@ -160,6 +173,33 @@ def generate_workload(seed: int, payments: int) -> list[Payment]:
             at_ms=rng.randint(0, 400),
         ))
     return workload
+
+
+@dataclass(frozen=True)
+class ReadRequest:
+    """One client balance read. The client is the account owner reading
+    their own balance -- the read-your-writes promise applies to them."""
+
+    client: str
+    account: str
+    node_id: int
+    at_ms: int
+
+
+def generate_reads(seed: int, count: int) -> list[ReadRequest]:
+    """Seed-driven balance reads interleaved with the payments, from
+    their own RNG stream so they never shift payment/fault decisions."""
+    rng = Engine(seed).rng_for("reads")
+    reads = []
+    for _ in range(count):
+        account = rng.choice(ACCOUNTS)
+        reads.append(ReadRequest(
+            client=account,
+            account=account,
+            node_id=rng.randrange(3),
+            at_ms=rng.randint(0, 700),
+        ))
+    return reads
 
 
 @dataclass
@@ -258,7 +298,8 @@ class Node:
 class Cluster:
     def __init__(self, seed: int, mode: str, payments: int = 40,
                  workload: list[Payment] | None = None,
-                 faults: dict | None = None) -> None:
+                 faults: dict | None = None,
+                 reads: list[ReadRequest] | None = None) -> None:
         assert mode in ("buggy", "fixed")
         self.mode = mode
         self.fixed = mode == "fixed"
@@ -286,7 +327,21 @@ class Cluster:
         # otherwise the seed's standard workload is generated.
         self.workload = (list(workload) if workload is not None
                          else generate_workload(seed, payments))
+        # Client-visible history: every payment request and balance
+        # read, with invoke/response times and what the client was
+        # told. Checked in verdict() by history.check_history.
+        self.history: list[HistoryEntry] = []
+        # Explicit reads (targeted tests) are replayed as-is; otherwise
+        # seed-driven reads interleaved with the payments.
+        # Sparse client reads (1 per 10 payments): dense reads against
+        # a partitioned single-replica-read system violate
+        # read-your-writes in nearly every seed, which saturates the
+        # measurement and hides the other faults.
+        self.reads = (list(reads) if reads is not None
+                      else generate_reads(
+                          seed, max(4, len(self.workload) // 10)))
         self._build_workload()
+        self._build_reads()
         self._build_faults()
 
     # -- topology ------------------------------------------------------
@@ -315,15 +370,103 @@ class Cluster:
             transit = p.transit_ms if p.transit_ms is not None else (
                 rng.randint(0, 100) if rng.random() < 0.95
                 else rng.randint(100, MAX_TRANSIT_MS + 70))
+            # The client is the sender; invoke time is when they issued
+            # the payment, before transit. The response is recorded
+            # when the system answers (commit ack / reject / lost).
+            hist = PaymentHistory(
+                client=p.sender, payment_id=p.payment_id,
+                sender=p.sender, receiver=p.receiver, amount=p.amount,
+                node_id=p.node_id, invoke_ms=p.at_ms)
+            self.history.append(hist)
             self.engine.schedule(
                 p.at_ms + transit,
                 f"client->{p.node_id} {p.payment_id} "
                 f"{p.sender}->{p.receiver} {p.amount} "
                 f"(deadline {p.deadline_ms}ms)",
-                lambda p=p: self._receive(
+                lambda p=p, hist=hist: self._receive(
                     p.payment_id, p.sender, p.receiver, p.amount, p.node_id,
-                    p.deadline_ms),
+                    p.deadline_ms, hist),
             )
+
+    def _build_reads(self) -> None:
+        for r in self.reads:
+            hist = ReadHistory(client=r.client, account=r.account,
+                               node_id=r.node_id, invoke_ms=r.at_ms)
+            self.history.append(hist)
+            self.engine.schedule(
+                r.at_ms,
+                f"client read {r.account} balance via node {r.node_id}",
+                lambda r=r, hist=hist: self._read(r, hist),
+            )
+
+    def _read(self, request: ReadRequest, hist: ReadHistory) -> str:
+        node = self.nodes[request.node_id]
+        if node.paused:
+            # Frozen node: the read queues and is answered on wake with
+            # whatever state the node then has.
+            name = (f"client read {request.account} balance via node "
+                    f"{request.node_id} (queued during pause)")
+            self._queue_if_paused(
+                node, name, lambda: self._read(request, hist),
+                "payment-queued-pause")
+            return f"node {request.node_id} paused, read queued"
+        self.features.add("balance-read")
+        hist.response_ms = self.engine.now
+        if not node.alive:
+            self.features.add("read-rejected")
+            hist.status = "lost"
+            hist.detail = f"node {request.node_id} is down"
+            return f"node {request.node_id} is down, read lost"
+        if self.fixed:
+            peers = self.reachable(node.node_id)
+            if len(peers) < 2:
+                self.features.add("read-rejected")
+                hist.status = "rejected"
+                hist.detail = f"no quorum ({len(peers)}/3 reachable)"
+                return (f"no quorum ({len(peers)}/3 reachable), "
+                        f"read rejected safely")
+            # Quorum read: catch the quorum up first (same WAL exchange
+            # as the payment path), then answer. Any two quorums
+            # intersect, so a previously committed payment cannot be
+            # missing -- read-your-writes and monotonic reads hold.
+            self._quorum_catch_up(peers)
+            self.features.add("quorum-read")
+            serving = peers[0]
+            hist.detail = f"quorum read {len(peers)}/3"
+        else:
+            # Buggy read: whichever replica the client happened to ask,
+            # however stale it is.
+            serving = node
+            hist.detail = "single-replica read"
+        hist.status = "ok"
+        hist.balance = serving.balances[request.account]
+        hist.watermark = max((e.seq for e in serving.wal), default=0)
+        hist.seen_payment_ids = tuple(sorted({
+            e.payment_id for e in serving.wal
+            if e.payment_id in serving.applied
+            and request.account in (e.sender, e.receiver)}))
+        # Stale = a payment committed before this read was invoked is
+        # missing from the state the client was shown.
+        if any(pid not in hist.seen_payment_ids
+               for pid, entry in self.committed.items()
+               if request.account in (entry.sender, entry.receiver)):
+            self.features.add("stale-read")
+        return (f"{request.account} balance {hist.balance} "
+                f"(watermark {hist.watermark}, "
+                f"{hist.detail})")
+
+    def _quorum_catch_up(self, peers: list[Node]) -> None:
+        """Peers exchange WALs so every peer has applied every entry
+        any of them has. Any two quorums intersect, so no committed
+        entry can be missing from the union."""
+        # Only checksum-valid entries are exchanged: a corrupted disk
+        # copy must never spread to peers through catch-up.
+        union = {e.payment_id: e for peer in peers for e in peer.wal
+                 if e.checksum_ok()}
+        for peer in peers:
+            for entry in sorted(union.values(), key=lambda e: e.seq):
+                if entry.payment_id not in peer.applied:
+                    peer.apply(entry, idempotent=True)
 
     def _build_faults(self) -> None:
         # Fault schedule has its own RNG stream: it depends only on the
@@ -363,7 +506,37 @@ class Cluster:
         sync_at = max(1500, sched["pause_end"] + 500,
                       sched["restart_at"] + 500,
                       sched["partition_heal"] + 500)
+        # Periodic anti-entropy gossip: reachable replicas exchange
+        # missing entries every 100ms. Without it a buggy replica that
+        # missed one replication message would stay stale forever,
+        # which no real eventually-consistent system does; with it,
+        # staleness is a window (partition, pause, crash) -- and the
+        # history checker catches reads inside that window.
+        gossip_at = 100
+        while gossip_at < min(sync_at, 5000):
+            self.engine.schedule(gossip_at, "anti-entropy gossip",
+                                 self._gossip)
+            gossip_at += 100
         self.engine.schedule(sync_at, "final sync (anti-entropy)", self._sync)
+
+    def _gossip(self) -> str:
+        if self.faults.get("replication_drop_all"):
+            return "gossip dropped (fault override)"
+        repaired = 0
+        for node in self.nodes:
+            if not node.alive or node.paused:
+                continue
+            peers = self.reachable(node.node_id)
+            union = {e.payment_id: e for peer in peers for e in peer.wal
+                     if e.checksum_ok()}
+            for peer in peers:
+                for entry in sorted(union.values(), key=lambda e: e.seq):
+                    if entry.payment_id not in peer.applied:
+                        peer.apply(entry, idempotent=True)
+                        repaired += 1
+        if repaired:
+            self.features.add("anti-entropy-gossip")
+        return f"gossip repaired {repaired} missing entries"
 
     def _announce_skew(self, skews: list[int],
                        synced_skews: list[int]) -> str:
@@ -467,8 +640,17 @@ class Cluster:
         return f"partition={partition}"
 
     # -- payment path --------------------------------------------------
+    def _answer(self, hist: PaymentHistory, status: str,
+                seq: int | None = None, detail: str = "") -> None:
+        """Record what the client was told, and when."""
+        hist.status = status
+        hist.response_ms = self.engine.now
+        hist.seq = seq
+        hist.detail = detail
+
     def _receive(self, pid: str, sender: str, receiver: str, amount: int,
-                 node_id: int, deadline_ms: int) -> str:
+                 node_id: int, deadline_ms: int,
+                 hist: PaymentHistory) -> str:
         node = self.nodes[node_id]
         if node.paused:
             # Frozen node: the message queues and is only seen on wake,
@@ -478,7 +660,7 @@ class Cluster:
             self._queue_if_paused(
                 node, name,
                 lambda: self._receive(pid, sender, receiver, amount,
-                                      node_id, deadline_ms),
+                                      node_id, deadline_ms, hist),
                 "payment-queued-pause")
             return f"node {node_id} paused, payment queued"
         self.features.add("payment-received")
@@ -495,22 +677,28 @@ class Cluster:
         if not node.alive:
             self.features.add("node-down-reject")
             self.rejected += 1
+            self._answer(hist, "lost", detail=f"node {node_id} is down")
             return f"node {node_id} is down, payment lost"
         if self.fixed:
             return self._receive_fixed(pid, sender, receiver, amount, node,
-                                       deadline_ms)
+                                       deadline_ms, hist)
         return self._receive_buggy(pid, sender, receiver, amount, node,
-                                   deadline_ms)
+                                   deadline_ms, hist)
 
     def _receive_fixed(self, pid, sender, receiver, amount, node,
-                       deadline_ms: int) -> str:
+                       deadline_ms: int, hist: PaymentHistory) -> str:
         peers = self.reachable(node.node_id)
         if len(peers) < 2:
             self.features.add("quorum-reject")
             self.rejected += 1
+            self._answer(hist, "rejected",
+                         detail=f"no quorum ({len(peers)}/3 reachable)")
             return f"no quorum ({len(peers)}/3 reachable), rejected safely"
         if pid in self.committed:
             self.features.add("duplicate-ignored")
+            self._answer(hist, "duplicate-ignored",
+                         seq=self.committed[pid].seq,
+                         detail="idempotency key")
             return "duplicate ignored (idempotency key)"
         # Expiry from the quorum's time interval, never one clock: each
         # synced reading is within SYNCED_SKEW_BOUND_MS of true time, so
@@ -527,9 +715,12 @@ class Cluster:
             self.engine.stats["expiry_rejected"] += 1
             if earliest > deadline_ms:
                 self.features.add("expiry-reject-quorum")
+                self._answer(hist, "rejected", detail="expired (quorum)")
                 return (f"expired: quorum time interval "
                         f"[{earliest},{latest}] past deadline {deadline_ms}")
             self.features.add("expiry-uncertain-reject")
+            self._answer(hist, "rejected",
+                         detail="expiry uncertain (quorum interval)")
             return (f"expiry uncertain: quorum time interval "
                     f"[{earliest},{latest}] straddles deadline "
                     f"{deadline_ms}, rejected safely")
@@ -539,15 +730,14 @@ class Cluster:
         # (Checking the "most applied" node's balance alone would be a
         # stale-read bug: it can miss the one entry that drained the
         # account while having applied many others.)
-        union = {e.payment_id: e for peer in peers for e in peer.wal}
-        for peer in peers:
-            for entry in sorted(union.values(), key=lambda e: e.seq):
-                if entry.payment_id not in peer.applied:
-                    peer.apply(entry, idempotent=True)
+        self._quorum_catch_up(peers)
         leader = peers[0]
         if leader.balances[sender] < amount:
             self.features.add("insufficient-reject")
             self.rejected += 1
+            self._answer(hist, "rejected",
+                         detail=f"insufficient balance "
+                                f"{leader.balances[sender]}")
             return f"rejected, {sender} balance {leader.balances[sender]} < {amount}"
         self._seq += 1
         entry = Entry(self._seq, pid, sender, receiver, amount)
@@ -561,10 +751,14 @@ class Cluster:
         self.features.add(f"quorum-{len(peers)}")
         if self.partition is not None:
             self.features.add("commit-during-partition")
+        # Ack only now: quorum committed, seq assigned, entry durable
+        # on the quorum's WALs. That is what ack honesty means.
+        self._answer(hist, "committed", seq=entry.seq,
+                     detail=f"quorum {len(peers)}/3")
         return f"committed with quorum {len(peers)}/3 (seq {entry.seq})"
 
     def _receive_buggy(self, pid, sender, receiver, amount, node,
-                       deadline_ms: int) -> str:
+                       deadline_ms: int, hist: PaymentHistory) -> str:
         # Bug 1: check now, debit later. Bug 2: no idempotency.
         # Bug 3: any node accepts alone, partition or not.
         # Bug 4: expiry decided by this node's own skewed clock. A clock
@@ -578,6 +772,8 @@ class Cluster:
                 self.features.add("valid-rejected-skew")
             self.rejected += 1
             self.engine.stats["expiry_rejected"] += 1
+            self._answer(hist, "rejected",
+                         detail="expired by local clock")
             return (f"rejected as expired by local clock "
                     f"(local {local_now}ms, deadline {deadline_ms}ms, "
                     f"skew {node.clock_skew_ms:+d}ms)")
@@ -587,16 +783,22 @@ class Cluster:
         if node.balances[sender] < amount:
             self.features.add("insufficient-reject")
             self.rejected += 1
+            self._answer(hist, "rejected",
+                         detail=f"insufficient local balance "
+                                f"{node.balances[sender]}")
             return f"rejected, local balance {node.balances[sender]} < {amount}"
         # This payment's own RNG: its delay/duplicate fate is decided by
         # (seed, payment_id) alone, so shrinking other payments out of
         # the workload cannot change what happens to this one.
         rng = self.engine.rng_for(f"payment:{pid}")
         delay = rng.randint(0, 30)
+        # The client is answered when the debit lands (settlement
+        # confirmation), not at approval -- so the history ack below
+        # is recorded in _buggy_apply, with the seq assigned there.
         self.engine.after(
             delay, f"node {node.node_id} debits {pid}",
             lambda: self._buggy_apply(pid, sender, receiver, amount, node, 0,
-                                      truly_expired),
+                                      truly_expired, hist),
         )
         # The network may also deliver this payment a second time.
         if rng.random() < 0.01:
@@ -611,22 +813,33 @@ class Cluster:
         return f"approved on local balance {node.balances[sender]}, debit in {delay}ms"
 
     def _buggy_apply(self, pid, sender, receiver, amount, node,
-                     apply_index: int, truly_expired: bool = False) -> str:
+                     apply_index: int, truly_expired: bool = False,
+                     hist: PaymentHistory | None = None) -> str:
         if node.paused:
             # The debit itself freezes with the node and bursts out on
             # wake, acting on the stale approval from before the pause.
             self._queue_if_paused(
                 node, f"node {node.node_id} debits {pid} (queued in pause)",
                 lambda: self._buggy_apply(pid, sender, receiver, amount,
-                                          node, apply_index, truly_expired),
+                                          node, apply_index, truly_expired,
+                                          hist),
                 "debit-queued-pause")
             return f"node {node.node_id} paused, debit queued"
         if not node.alive:
             self.features.add("debit-lost-node-down")
+            if hist is not None:
+                self._answer(hist, "lost",
+                             detail=f"node {node.node_id} down at debit")
             return f"node {node.node_id} down, debit lost"
         self._seq += 1
         entry = Entry(self._seq, pid, sender, receiver, amount)
         self.committed.setdefault(pid, entry)
+        if hist is not None:
+            # Settlement ack: the debit landed on this one node. No
+            # quorum was consulted -- the history checker judges what
+            # that means for the customer's later reads.
+            self._answer(hist, "committed", seq=entry.seq,
+                         detail=f"single node {node.node_id}, no quorum")
         if truly_expired:
             self.features.add("expired-committed")
             self.expired_committed.append(pid)
@@ -649,7 +862,10 @@ class Cluster:
                 continue
             rng = self.engine.rng_for(
                 f"payment:{pid}:apply:{apply_index}:replicate:{peer.node_id}")
-            if rng.random() < 0.25:
+            # Fault override for targeted tests: drop every replication
+            # message, so replicas stay stale until final sync.
+            if self.faults.get("replication_drop_all") or \
+                    rng.random() < 0.25:
                 self.features.add("replication-dropped")
                 self.engine.stats["dropped"] += 1
                 continue
@@ -753,11 +969,37 @@ class Cluster:
             problems.append("replicas did not converge to the same balances")
         else:
             self.features.add("converged")
+        # Client history: what the customer was told must be true.
+        # Requests still unanswered at end of run are lost.
+        for entry in self.history:
+            if entry.status == "pending":
+                entry.status = "lost"
+                entry.detail = "no response by end of run"
+        max_apply_count: dict[str, int] = {}
+        for node in self.nodes:
+            for pid, count in node.apply_count.items():
+                max_apply_count[pid] = max(
+                    max_apply_count.get(pid, 0), count)
+        history_problems = check_history(
+            self.history,
+            {pid: e.seq for pid, e in self.committed.items()},
+            max_apply_count,
+            START_BALANCE)
+        if history_problems:
+            self.features.add("history-violation")
+            problems.extend(f"history: {p}" for p in history_problems)
+        reads = [e for e in self.history if isinstance(e, ReadHistory)]
         return {
             "mode": self.mode,
             "seed": self.engine.seed,
             "ok": not problems,
             "problems": problems,
+            "history_problems": history_problems,
+            "history": {
+                "payments": len(self.history) - len(reads),
+                "reads": len(reads),
+                "reads_ok": sum(1 for r in reads if r.status == "ok"),
+            },
             "committed": len(self.committed),
             "rejected": self.rejected,
             "trace_hash": self.engine.trace_hash(),
