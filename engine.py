@@ -19,16 +19,23 @@ import hashlib
 import heapq
 import random
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable
 
 
+# Cached: the same (seed, label) streams are re-derived constantly --
+# buggy and fixed mode run the same seed, hunt/shrink replay seeds,
+# and every event schedule derives a tie-break seed. The function is
+# pure, so caching cannot change any run; the bound keeps a long
+# hunt from growing the cache without limit.
+@lru_cache(maxsize=65536)
 def derive_seed(seed: int, label: str) -> int:
     """Stable integer seed for one labelled decision stream."""
     digest = hashlib.sha256(f"{seed}:{label}".encode()).digest()
     return int.from_bytes(digest[:8], "big")
 
 
-@dataclass(order=True)
+@dataclass(order=True, slots=True)
 class Event:
     at: int
     seq: int
@@ -65,14 +72,21 @@ class Engine:
 
     def run(self, after_each: Callable[[], None] | None = None,
             until: int | None = None) -> None:
-        while self._queue:
-            if until is not None and self._queue[0].at > until:
+        # Locals bound once: this loop runs once per event (~100 per
+        # run, tens of thousands per bench), so attribute lookups here
+        # are the engine's main cost after the actions themselves.
+        queue = self._queue
+        trace_append = self.trace.append
+        stats = self.stats
+        heappop = heapq.heappop
+        while queue:
+            if until is not None and queue[0].at > until:
                 break
-            event = heapq.heappop(self._queue)
+            event = heappop(queue)
             self.now = event.at
             detail = event.action()
-            self.stats["events"] += 1
-            self.trace.append(f"t={event.at:>5}ms  {event.name:<42} {detail}")
+            stats["events"] += 1
+            trace_append(f"t={event.at:>5}ms  {event.name:<42} {detail}")
             if after_each is not None:
                 after_each()
 
