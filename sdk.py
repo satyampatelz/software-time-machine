@@ -52,6 +52,14 @@ Context (``ctx``) given to every handler:
   paused, same side of any partition), including self.
 - ``ctx.after(delay_ms, method, *args)`` -- local timer on this replica
   (for gossip / anti-entropy loops). Timers stop at the run horizon.
+- ``ctx.feature(name)`` -- mark a coverage feature: an interesting
+  situation your service reached (``"lease-reclaimed"``,
+  ``"duplicate-ignored"``, ...). The machine also records automatic
+  features (faults fired, dropped/duplicated messages, query
+  unavailable, crash/restart, snapshot/restore, handler errors).
+  ``result.features`` is the sorted union. Features never affect the
+  run itself; they exist so :func:`hunt` can tell which runs explored
+  somewhere new.
 
 A service may define ``on_start(ctx)``; it is called on every replica
 at virtual time 0 (schedule your first gossip timer there).
@@ -62,6 +70,17 @@ one dict per delivered/lost operation with op_id, client, method, args,
 node, invoke_at, response_at, status ("ok" / "lost" / "error") and
 result. Temporal properties (read-your-writes, no stale reads) are
 checked against the history; state properties against the replicas.
+
+Searching: ``search(...)`` tries seeds in order and returns the first
+failure. ``hunt(...)`` is the coverage-guided version for services:
+it keeps a corpus of runs that discovered new features (or failed)
+and mutates them -- new fault seed, fault probabilities/delays,
+fault toggles, ops retimed into the fault windows, duplicated ops
+(client retries), ops pinned to one node, bursts. ``blind_hunt(...)``
+is the unguided baseline over the same budget, so the comparison is
+apples-to-apples. Both are deterministic given ``hunt_seed`` (blind
+uses sequential seeds). A hunt failure replays exactly via
+``result.replay()``.
 
 Determinism: same seed + same workload -> identical trace and trace
 hash. All randomness comes from seeded streams derived from the seed.
@@ -76,7 +95,8 @@ from __future__ import annotations
 
 import copy
 import random
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from engine import Engine, derive_seed
@@ -138,6 +158,29 @@ class Result:
     stats: dict = field(default_factory=dict)
 
 
+#: Coverage features the machine records by itself, without the
+#: service marking anything. A service adds its own via
+#: ``ctx.feature(name)``, so hunt coverage has no fixed denominator:
+#: it is "distinct interesting situations seen", not a percentage.
+AUTO_FEATURES = (
+    "client-op", "client-op-lost", "client-op-error",
+    "replica-message", "replica-message-lost", "timer",
+    "query", "query-unavailable", "query-dropped",
+    "dropped-message", "duplicate-delivery", "partition-drop",
+    "partition", "partition-heal", "pause", "pause-queue",
+    "crash", "restart", "disk-snapshot", "disk-restore",
+    "handler-error", "invariant-failure",
+    # Combinations: activity while a partition is active, and why a
+    # query peer was unreachable. These are the corners a hunt can
+    # actually climb towards; the plain fault features saturate in
+    # the first few seeds.
+    "client-op-during-partition", "send-during-partition",
+    "crash-during-partition", "restart-during-partition",
+    "pause-during-partition", "query-peer-down", "query-peer-paused",
+    "query-peer-partitioned",
+)
+
+
 @dataclass
 class SearchResult:
     seed: int | None          # first failing seed, or None
@@ -192,6 +235,19 @@ class Context:
         if delay_ms < 0:
             raise ValueError(f"delay_ms must be >= 0, got {delay_ms}")
         self._machine._timer(self.node_id, delay_ms, method, args)
+
+    def feature(self, name: str) -> None:
+        """Mark a coverage feature for this run (see module docs).
+
+        Mark situations, not every call: ``"lease-reclaimed"`` when a
+        lease expiry path runs, ``"duplicate-ignored"`` when an
+        idempotency key saves you. The hunt keeps runs that mark
+        something new and mutates them, so a feature that fires on
+        every run teaches it nothing."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"feature name must be a non-empty string, got {name!r}")
+        self._machine._features.add(name.strip())
 
 
 @dataclass
@@ -308,22 +364,29 @@ class Machine:
         return f"partition={partition}"
 
     def _pause(self, node_id: int, length: int) -> str:
+        if self._partition is not None:
+            self._features.add("pause-during-partition")
         node = self._nodes[node_id]
         node.paused_until = max(node.paused_until, self.engine.now + length)
         self._features.add("pause")
         return f"node {node_id} frozen until t={node.paused_until}ms"
 
     def _crash(self, node_id: int) -> str:
+        if self._partition is not None:
+            self._features.add("crash-during-partition")
         self._nodes[node_id].alive = False
         self.engine.stats["crashes"] += 1
         self._features.add("crash")
         return f"node {node_id} down; disk snapshot kept"
 
     def _restart(self, node_id: int) -> str:
+        if self._partition is not None:
+            self._features.add("restart-during-partition")
         node = self._nodes[node_id]
         node.service = self.factory()
         try:
             self._restore(node.service, node.disk)
+            self._features.add("disk-restore")
         except Exception as exc:
             # A raising restore() must not crash the machine either:
             # record it, and the node comes up with fresh state.
@@ -353,7 +416,9 @@ class Machine:
         not crash the machine: the failure is recorded as a problem
         (the run is not ok) and the previous disk state is kept."""
         try:
-            return self._snapshot(service)
+            snapshot = self._snapshot(service)
+            self._features.add("disk-snapshot")
+            return snapshot
         except Exception as exc:
             self._problems.append(
                 f"snapshot on node {node_id} raised {exc!r}; "
@@ -418,6 +483,8 @@ class Machine:
         return f"in flight, delay {delay}ms" + (", duplicated" if copies > 1 else "")
 
     def _handle_client(self, op_id: int, op: Op, node_id: int) -> str:
+        if self._partition is not None:
+            self._features.add("client-op-during-partition")
         node = self._nodes[node_id]
         if not node.alive:
             self._record(op_id, op, node_id, "lost", None)
@@ -442,6 +509,8 @@ class Machine:
 
     def _record(self, op_id: int, op: Op, node_id: int,
                 status: str, result: Any) -> None:
+        if status in ("lost", "error"):
+            self._features.add(f"client-op-{status}")
         self._history.append({
             "op_id": op_id, "client": op.client, "method": op.method,
             "args": op.args, "node": node_id, "invoke_at": op.at_ms,
@@ -451,6 +520,8 @@ class Machine:
     def _send(self, from_node: int, to_node: int, method: str,
               args: tuple) -> None:
         self._features.add("replica-message")
+        if self._partition is not None:
+            self._features.add("send-during-partition")
         self._msg_counter += 1
         msg = self._msg_counter
         rng = self.engine.rng_for(f"msg:{msg}:{from_node}->{to_node}:{method}")
@@ -480,6 +551,7 @@ class Machine:
     def _handle_replica(self, node_id: int, method: str, args: tuple) -> str:
         node = self._nodes[node_id]
         if not node.alive:
+            self._features.add("replica-message-lost")
             return f"node {node_id} down, {method} lost"
         if self.engine.now < node.paused_until:
             wake = node.paused_until
@@ -499,15 +571,25 @@ class Machine:
 
     def _timer(self, node_id: int, delay_ms: int, method: str,
                args: tuple) -> None:
+        def fire() -> str:
+            self._features.add("timer")
+            return self._handle_replica(node_id, method, args)
+
         self.engine.after(
-            delay_ms, f"timer {method} on node {node_id}",
-            lambda: self._handle_replica(node_id, method, args))
+            delay_ms, f"timer {method} on node {node_id}", fire)
 
     def _query(self, from_node: int, to_node: int, method: str,
                args: tuple) -> Any:
         self._features.add("query")
         if to_node not in self._reachable(from_node):
             self._features.add("query-unavailable")
+            peer = self._nodes[to_node]
+            if not peer.alive:
+                self._features.add("query-peer-down")
+            elif self.engine.now < peer.paused_until:
+                self._features.add("query-peer-paused")
+            else:
+                self._features.add("query-peer-partitioned")
             raise NodeUnavailable(
                 f"node {to_node} unreachable from node {from_node}")
         if to_node != from_node:
@@ -519,6 +601,7 @@ class Machine:
             if rng.random() < self.faults.drop_p:
                 self.engine.stats["dropped"] += 1
                 self._features.add("dropped-message")
+                self._features.add("query-dropped")
                 raise NodeUnavailable(
                     f"query {method} {from_node}->{to_node} dropped")
         return self._call(to_node, method, args, None, None)
@@ -556,3 +639,353 @@ def search(service_factory: Callable[[], Any],
             return SearchResult(seed=seed, result=result, searched=searched,
                                 _replay=lambda seed=seed: run_one(seed))
     return SearchResult(seed=None, result=None, searched=searched)
+
+
+# -- coverage-guided hunt for user services ------------------------------
+# The cluster hunt (hunt.py) mutates (seed, payment workload) genomes.
+# The same idea for SDK services: a genome is (seed, nodes, faults,
+# ops). Mutating the seed integer alone has no locality (it is hashed
+# into the fault schedule), so the operators shape the structured
+# parts -- fault probabilities/delays/toggles and the op list -- and
+# the corpus keeps genomes that discovered new coverage features
+# (automatic + ctx.feature marks) or failed.
+
+
+@dataclass(frozen=True)
+class HuntGenome:
+    seed: int
+    nodes: int
+    faults: Faults
+    ops: tuple[Op, ...]
+    origin: str = "seed"
+
+    def describe(self) -> dict:
+        return {"seed": self.seed, "nodes": self.nodes,
+                "ops": len(self.ops), "origin": self.origin,
+                "faults": {"delay_ms": self.faults.delay_ms,
+                           "drop_p": self.faults.drop_p,
+                           "duplicate_p": self.faults.duplicate_p,
+                           "partition": self.faults.partition,
+                           "pause": self.faults.pause,
+                           "crash": self.faults.crash}}
+
+
+@dataclass
+class HuntResult:
+    budget: int
+    hunt_seed: int | None     # None for the blind baseline
+    guided: bool
+    searched: int             # runs actually executed (== budget)
+    failures: list[dict]      # one dict per failing run
+    features: list[str]       # sorted union of coverage features
+    coverage_history: list[int]  # distinct features after each run
+    corpus_size: int          # 0 for blind (no corpus kept)
+    first_failure: Result | None = None
+    _replay: Callable[[], Result] | None = field(default=None, repr=False)
+
+    @property
+    def failure_count(self) -> int:
+        return len(self.failures)
+
+    def replay(self) -> Result:
+        """Re-run the first failing genome; trace hash must match."""
+        if self._replay is None:
+            raise ValueError("hunt found no failure to replay")
+        return self._replay()
+
+
+@dataclass
+class _CorpusEntry:
+    genome: HuntGenome
+    features: frozenset
+    failed: bool
+    new_features: int
+
+
+def _hunt_setup(workload, budget, nodes, node_choices, settle_ms):
+    if not isinstance(budget, int) or isinstance(budget, bool) \
+            or budget < 0:
+        raise ValueError(f"budget must be an int >= 0, got {budget!r}")
+    if nodes < 1:
+        raise ValueError("nodes must be >= 1")
+    if settle_ms < 0:
+        raise ValueError(f"settle_ms must be >= 0, got {settle_ms}")
+    choices = tuple(node_choices) if node_choices is not None else (nodes,)
+    if not choices or any(not isinstance(n, int) or n < 1
+                           for n in choices):
+        raise ValueError(
+            f"node_choices must be positive ints, got {node_choices!r}")
+    if nodes not in choices:
+        choices = (nodes,) + choices
+
+    def base_ops(seed: int) -> tuple[Op, ...]:
+        ops = workload(seed) if callable(workload) else workload
+        return tuple(ops)
+
+    return choices, base_ops
+
+
+def _run_genome(factory, genome: HuntGenome, invariants,
+                settle_ms: int) -> Result:
+    return Machine(factory, nodes=genome.nodes, seed=genome.seed,
+                   faults=genome.faults).run(
+        list(genome.ops), invariants, settle_ms)
+
+
+def blind_hunt(service_factory: Callable[[], Any],
+               workload: list[Op] | Callable[[int], list[Op]],
+               invariants: list[Callable] | None = None,
+               budget: int = 200, nodes: int = 3,
+               faults: Faults | None = None,
+               settle_ms: int = 1000) -> HuntResult:
+    """Baseline: sequential seeds, standard faults/workload, no
+    guidance. Same budget accounting as :func:`hunt`."""
+    _choices, base_ops = _hunt_setup(workload, budget, nodes, None,
+                                     settle_ms)
+    base_faults = faults or Faults()
+    coverage: set[str] = set()
+    history: list[int] = []
+    failures: list[dict] = []
+    first: Result | None = None
+    replay_genome: HuntGenome | None = None
+    for seed in range(budget):
+        genome = HuntGenome(seed, nodes, base_faults, base_ops(seed),
+                            origin="blind")
+        result = _run_genome(service_factory, genome, invariants,
+                             settle_ms)
+        coverage.update(result.features)
+        history.append(len(coverage))
+        if not result.ok:
+            failures.append({**genome.describe(),
+                             "problem": result.problems[0],
+                             "trace_hash": result.trace_hash})
+            if first is None:
+                first, replay_genome = result, genome
+    return HuntResult(
+        budget=budget, hunt_seed=None, guided=False, searched=budget,
+        failures=failures, features=sorted(coverage),
+        coverage_history=history, corpus_size=0, first_failure=first,
+        _replay=(lambda g=replay_genome: _run_genome(
+            service_factory, g, invariants, settle_ms))
+        if replay_genome is not None else None)
+
+
+# Mutation operators: each takes (rng, genome, corpus, node_choices)
+# and returns a new genome. Fault windows in the SDK schedule live
+# roughly in t=50..450ms, so op operators aim there.
+
+def _mut_new_seed(rng, genome, corpus, choices):
+    return replace(genome, seed=rng.randrange(1_000_000),
+                   origin="new-fault-seed")
+
+
+def _mut_fault_probabilities(rng, genome, corpus, choices):
+    def scale(p):
+        # Climb towards nastier faults, sometimes back off; cap well
+        # below 1 so the run still exercises the service.
+        factor = rng.choice([0.5, 2.0, 3.0, 5.0])
+        return min(0.6, max(0.0, p * factor)) if p else rng.choice(
+            [0.0, 0.05, 0.15])
+
+    faults = replace(genome.faults,
+                     drop_p=round(scale(genome.faults.drop_p), 4),
+                     duplicate_p=round(
+                         scale(genome.faults.duplicate_p), 4))
+    return replace(genome, faults=faults, origin="fault-probabilities")
+
+
+def _mut_delay(rng, genome, corpus, choices):
+    lo, hi = genome.faults.delay_ms
+    hi = rng.choice([5, 15, 30, 60, 120, 250])
+    lo = min(lo, hi)
+    if rng.random() < 0.3:
+        lo = rng.randint(0, hi)
+    return replace(genome, faults=replace(genome.faults,
+                                          delay_ms=(lo, hi)),
+                   origin="delay-range")
+
+
+def _mut_toggle_fault(rng, genome, corpus, choices):
+    name = rng.choice(["partition", "pause", "crash"])
+    faults = replace(genome.faults,
+                     **{name: not getattr(genome.faults, name)})
+    return replace(genome, faults=faults, origin=f"toggle-{name}")
+
+
+def _mut_retime_ops(rng, genome, corpus, choices):
+    if not genome.ops:
+        return genome
+    ops = list(genome.ops)
+    for _ in range(rng.randint(1, 4)):
+        i = rng.randrange(len(ops))
+        ops[i] = replace(ops[i], at_ms=rng.randint(40, 460))
+    return replace(genome, ops=tuple(ops), origin="retime-into-faults")
+
+
+def _mut_duplicate_op(rng, genome, corpus, choices):
+    """Client retry: same op delivered again a few ms later. The
+    retry gets a fresh op_id, exactly like a real client retry that
+    does not reuse its idempotency key."""
+    if not genome.ops:
+        return genome
+    ops = list(genome.ops)
+    for _ in range(rng.randint(1, 3)):
+        op = rng.choice(ops)
+        ops.append(replace(op, at_ms=op.at_ms + rng.randint(1, 30),
+                           node=rng.randrange(genome.nodes)))
+    return replace(genome, ops=tuple(ops), origin="duplicate-op")
+
+
+def _mut_pin_node(rng, genome, corpus, choices):
+    if not genome.ops:
+        return genome
+    node = rng.randrange(genome.nodes)
+    ops = [replace(op, node=node) if rng.random() < 0.5 else op
+           for op in genome.ops]
+    return replace(genome, ops=tuple(ops), origin="pin-node")
+
+
+def _mut_burst_ops(rng, genome, corpus, choices):
+    if not genome.ops:
+        return genome
+    ops = list(genome.ops)
+    at = rng.randint(40, 400)
+    for _ in range(rng.randint(2, 6)):
+        i = rng.randrange(len(ops))
+        ops[i] = replace(ops[i], at_ms=at + rng.randint(0, 15))
+    return replace(genome, ops=tuple(ops), origin="burst-ops")
+
+
+def _mut_nodes(rng, genome, corpus, choices):
+    # Only reachable when the caller opted in via node_choices:
+    # many services hardcode their cluster size (majority, peer
+    # loops), and resizing those manufactures fake failures.
+    return replace(genome, nodes=rng.choice(choices),
+                   origin="resize-nodes")
+
+
+def _mut_splice(rng, genome, corpus, choices):
+    other = rng.choice(corpus).genome
+    if not genome.ops or not other.ops:
+        return genome
+    cut = len(genome.ops) // 2
+    ops = genome.ops[:cut] + other.ops[cut:]
+    return replace(genome, ops=tuple(ops), origin="splice")
+
+
+_HUNT_OPERATORS = [
+    _mut_new_seed, _mut_fault_probabilities, _mut_delay,
+    _mut_toggle_fault, _mut_retime_ops, _mut_duplicate_op,
+    _mut_pin_node, _mut_burst_ops, _mut_splice,
+]
+
+
+def hunt(service_factory: Callable[[], Any],
+         workload: list[Op] | Callable[[int], list[Op]],
+         invariants: list[Callable] | None = None,
+         budget: int = 200, hunt_seed: int = 0, nodes: int = 3,
+         faults: Faults | None = None, settle_ms: int = 1000,
+         node_choices: tuple[int, ...] | None = None) -> HuntResult:
+    """Coverage-guided search over (seed, faults, ops) genomes.
+
+    Deterministic given ``hunt_seed``. Budget is counted in machine
+    runs, exactly like :func:`blind_hunt`. The corpus keeps genomes
+    that discovered new features, found a new kind of failure, or
+    (sampled) failed at all; mutations favour those parents.
+
+    ``node_choices`` opts in to resizing the cluster during mutation
+    (e.g. ``(3, 5)``). It is off by default because services often
+    hardcode their cluster size, and resizing those manufactures
+    failures that say nothing about the service.
+
+    Note the hunt searches a wider input space than blind sequential
+    seeds (mutated faults and workloads), so a higher failure count
+    is partly wider inputs, not purely smarter search -- the same
+    caveat as the cluster hunt. Coverage is the cleaner signal.
+    """
+    choices, base_ops = _hunt_setup(workload, budget, nodes,
+                                    node_choices, settle_ms)
+    base_faults = faults or Faults()
+    operators = list(_HUNT_OPERATORS)
+    if len(choices) > 1:
+        operators.append(_mut_nodes)
+    rng = random.Random(derive_seed(hunt_seed, "sdk-hunt"))
+    coverage: set[str] = set()
+    problem_kinds: set[str] = set()
+    corpus: list[_CorpusEntry] = []
+    history: list[int] = []
+    failures: list[dict] = []
+    first: Result | None = None
+    replay_genome: HuntGenome | None = None
+    tried = 0
+    base_len = len(base_ops(0))
+
+    def run_genome(genome: HuntGenome) -> None:
+        nonlocal tried, first, replay_genome
+        result = _run_genome(service_factory, genome, invariants,
+                             settle_ms)
+        tried += 1
+        features = frozenset(result.features)
+        new = features - coverage
+        coverage.update(features)
+        history.append(len(coverage))
+        kind = None
+        if not result.ok:
+            # Normalise away numbers/lists: "counts [29, 30] != 30"
+            # and "counts [28, 30] != 30" are the same kind of
+            # failure, not two corpus-worthy discoveries.
+            kind = re.sub(r"[^a-z ]+", " ",
+                          result.problems[0].lower()).split()
+            kind = " ".join(kind[:6])
+            failures.append({**genome.describe(),
+                             "problem": result.problems[0],
+                             "trace_hash": result.trace_hash})
+            if first is None:
+                first, replay_genome = result, genome
+        # The sampled admission keeps parent diversity when coverage
+        # saturates early (automatic features do): without it the
+        # corpus collapses to the first genome and every mutation
+        # descends from one parent.
+        if new or (kind and kind not in problem_kinds) or \
+                (kind and rng.random() < 0.25) or rng.random() < 0.05:
+            corpus.append(_CorpusEntry(genome, features,
+                                       not result.ok, len(new)))
+        if kind:
+            problem_kinds.add(kind)
+
+    def seed_genome() -> HuntGenome:
+        seed = rng.randrange(1_000_000)
+        return HuntGenome(seed, nodes, base_faults, base_ops(seed))
+
+    initial = min(budget, max(10, budget // 8))
+    for _ in range(initial):
+        run_genome(seed_genome())
+
+    while tried < budget:
+        if not corpus:  # cannot happen (first run always adds)
+            run_genome(seed_genome())
+            continue
+        weights = [1 + 3 * e.new_features + (2 if e.failed else 0)
+                   for e in corpus]
+        parent = rng.choices(corpus, weights=weights)[0]
+        child = parent.genome
+        for _ in range(1 if rng.random() < 0.75 else 2):
+            child = rng.choice(operators)(rng, child, corpus, choices)
+        # Keep workloads bounded so a run stays comparable in cost,
+        # and op node pins inside the (possibly resized) cluster.
+        ops = tuple(
+            replace(op, node=op.node % child.nodes)
+            if op.node is not None and op.node >= child.nodes else op
+            for op in child.ops[:base_len + 15])
+        if ops != child.ops:
+            child = replace(child, ops=ops)
+        run_genome(child)
+
+    return HuntResult(
+        budget=budget, hunt_seed=hunt_seed, guided=True, searched=tried,
+        failures=failures, features=sorted(coverage),
+        coverage_history=history, corpus_size=len(corpus),
+        first_failure=first,
+        _replay=(lambda g=replay_genome: _run_genome(
+            service_factory, g, invariants, settle_ms))
+        if replay_genome is not None else None)
