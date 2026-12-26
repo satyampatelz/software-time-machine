@@ -9,9 +9,13 @@ can be **replayed exactly**, event by event.
 
 ## What is real here
 
-- A **3-node replicated payment ledger** (`cluster.py`) with a
-  write-ahead log (WAL) per node. A crashed node restarts and recovers
-  its exact state by replaying its WAL.
+- An **N-node replicated payment ledger** (`cluster.py`, default
+  3 nodes; `--nodes 5` / `--nodes 7` for larger clusters, quorum =
+  majority `floor(N/2)+1`) with a write-ahead log (WAL) per node. A
+  crashed node restarts and recovers its exact state by replaying its
+  WAL. Even sizes are allowed but waste a node (4 nodes need a quorum
+  of 3, exactly like 5); `--nodes 1` is a degenerate single node that
+  cannot be partitioned.
 - A **deterministic engine** (`engine.py`): virtual clock, seeded event
   ordering, and a trace hash fingerprinting every run.
 - **Fault injection from the seed**: network delay, dropped messages,
@@ -55,7 +59,7 @@ can be **replayed exactly**, event by event.
   case (seed 2 shrinks 40 -> 3 payments). This works because every
   payment's fault decisions come from its own seeded RNG, so removing
   payments cannot change the fate of the ones that remain.
-- A **coverage-guided hunt** (`hunt.py`): every run reports which of 55
+- A **coverage-guided hunt** (`hunt.py`): every run reports which of 60
   coverage features it exercised (partition overlap, crash window,
   duplicate delivery, quorum reject, replica divergence, negative
   balance, clock-skew expiry, pause queueing, checksum detection,
@@ -76,8 +80,8 @@ Same workload, same faults, two implementations:
   without checking it. This is how real systems double-spend during a
   partition, double-charge on a duplicated message, accept expired
   payments, and resurrect corrupted disk state.
-- `fixed` -- a payment commits only with a quorum (2 of 3 nodes
-  reachable), check-and-debit is atomic, every payment carries an
+- `fixed` -- a payment commits only with a quorum (a majority of
+  nodes reachable; 2 of 3 by default, 3 of 5, 4 of 7), check-and-debit is atomic, every payment carries an
   idempotency key, clocks are synced and expiry is decided from the
   quorum's time interval (commit only when even the latest possible
   true time is before the deadline), and every WAL entry carries a
@@ -93,6 +97,8 @@ do not prove are in [RESULTS.md](RESULTS.md)):
              fixed   0/500
 2000 seeds:  buggy 1768/2000 broke a rule (88.4%, history: 1593/2000)
              fixed    0/2000
+500 seeds, 5 nodes:  buggy 440/500 (history: 403/500), fixed 0/500
+500 seeds, 7 nodes:  buggy 459/500 (history: 411/500), fixed 0/500
 ```
 
 History violations are most of the buggy total: a system that acks a
@@ -110,8 +116,8 @@ standard ones -- which is exactly the point of coverage guidance, and
 is stated here so the comparison is honest):
 
 ```
-blind sequential:  182 failures, 44/55 features
-hunt (guided):     175 failures, 47/55 features
+blind sequential:  182 failures, 44/60 features
+hunt (guided):     175 failures, 47/60 features
 ```
 
 Features only the hunt reached: `duplicate-payment-received`,
@@ -119,7 +125,7 @@ Features only the hunt reached: `duplicate-payment-received`,
 coverage but not on failure count, and that is stated plainly:
 history violations make even blind search fail ~90% of seeds, near
 the ceiling, so failure count no longer discriminates -- coverage
-does. In fixed mode the hunt found 0 failures in 200 runs at 35/55
+does. In fixed mode the hunt found 0 failures in 200 runs at 35/60
 feature coverage.
 
 ## Speed
@@ -226,6 +232,7 @@ works exactly the same.
 
 ```bash
 python3 cli.py compare --seeds 500          # buggy vs fixed (parallel)
+python3 cli.py compare --seeds 500 --nodes 5   # 5-node cluster (quorum 3)
 python3 cli.py compare --seeds 2000 --workers 4
 python3 cli.py search  --mode buggy --seeds 500 --workers 4
 python3 cli.py bench   --seeds 150          # seeds/sec vs worker count
@@ -238,7 +245,7 @@ python3 cli.py run     --mode buggy --seed 0 --history   # what the customer saw
 python3 demo.py                              # the original 1-node example
 python3 example_counter.py                   # SDK: buggy vs fixed counter
 python3 example_kv.py                        # SDK: buggy vs fixed KV store
-python3 -m unittest test_time_machine test_cluster test_shrink test_hunt test_faults test_history test_parallel test_sdk test_hardening -v
+python3 -m unittest discover -p 'test_*.py' -v
 ```
 
 No dependencies. Python 3.10+.
@@ -252,7 +259,8 @@ self-payment) are rejected before they reach the ledger in both modes.
 ## Files
 
 1. `engine.py` -- deterministic scheduler, virtual time, trace hash.
-2. `cluster.py` -- 3-node ledger, quorum vs buggy mode, faults, WAL recovery.
+2. `cluster.py` -- N-node ledger (default 3), majority quorum vs buggy
+   mode, faults, WAL recovery.
 3. `cli.py` -- search / run / replay / compare / shrink / hunt / bench /
    breakdown,
    JSON reports.
@@ -274,7 +282,7 @@ self-payment) are rejected before they reach the ledger in both modes.
 10. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
    `test_hunt.py`, `test_faults.py`, `test_history.py`,
    `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
-   `test_results.py` -- 98 tests,
+   `test_results.py`, `test_nodes.py` -- 110 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -319,7 +327,8 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
 - [x] Crash/restart with WAL recovery
 - [x] Clock skew + payment expiry, long pause, disk corruption with
       per-entry WAL checksums
-- [x] Multi-node ledger with quorum commit
+- [x] Multi-node ledger with quorum commit, generalized to N nodes
+      (3/5/7 measured, majority quorum, default-3 runs bit-identical)
 - [x] Coverage-guided seed search instead of blind seeds
 - [x] Client history checker: what the customer saw must be true
 - [x] SDK so a real service can run inside the machine

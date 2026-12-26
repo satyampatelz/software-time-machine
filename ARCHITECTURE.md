@@ -16,8 +16,10 @@ distributed-systems debugging — reproducing a rare ordering bug — into
 
 This project has two systems under test:
 
-1. A built-in **3-node replicated payment ledger** (`cluster.py`) with a
-   deliberately `buggy` implementation and a `fixed` one, so the machine
+1. A built-in **N-node replicated payment ledger** (`cluster.py`,
+   default 3 nodes, `--nodes` for other sizes, quorum = majority
+   `floor(N/2)+1`) with a deliberately `buggy` implementation and a
+   `fixed` one, so the machine
    can be measured: how often does it catch the buggy one, and does it
    ever false-alarm on the fixed one?
 2. **Your own Python service** via the SDK (`sdk.py`), run as N replicas
@@ -95,7 +97,7 @@ only) — plus a final sync after all fault windows close.
 
 | Aspect | `buggy` | `fixed` |
 |---|---|---|
-| Accept rule | Any single node accepts alone | Quorum: 2 of 3 nodes reachable |
+| Accept rule | Any single node accepts alone | Quorum: majority of nodes reachable (2 of 3, 3 of 5, 4 of 7) |
 | Balance check | Check now, debit 0–30 ms later | Atomic check-and-debit at commit |
 | Idempotency | None; a duplicated delivery debits again | Payment id is the idempotency key; duplicates ignored |
 | Replication | Best-effort, 25% of replication messages dropped | Applied to the reachable quorum at commit; gossip + catch-up repair the rest |
@@ -174,7 +176,7 @@ every 100 ms, because the partition/pause/crash windows are enough.
 
 ## Coverage features and the hunt
 
-Every run reports which of **55 coverage features** it exercised
+Every run reports which of **60 coverage features** it exercised
 (`cluster.FEATURES`): partition overlap shapes, quorum sizes and rejects,
 duplicate delivered vs ignored, crash-during-partition, restart-empty,
 replica divergence (including 3-way), negative balance, double-apply,
@@ -210,11 +212,11 @@ hunt searches a wider input space (mutated workloads), which is the
 point of coverage guidance. Everything is deterministic given the hunt
 seed.
 
-Measured (budget 200, buggy): hunt 175 failures at 47/55 features vs
-blind 182 failures at 44/55. The hunt wins coverage, not failure count —
+Measured (budget 200, buggy): hunt 175 failures at 47/60 features vs
+blind 182 failures at 44/60. The hunt wins coverage, not failure count —
 history violations make even blind search fail ~90% of seeds, near the
 ceiling, so coverage is the discriminating metric. In fixed mode the
-hunt found 0 failures in 200 runs at 35/55 coverage: it is also a
+hunt found 0 failures in 200 runs at 35/60 coverage: it is also a
 false-alarm check on the fixed implementation.
 
 ## Trace shrinker
@@ -298,11 +300,20 @@ seeds per second with zero behavioural drift:
 
 ## Design decisions
 
-- **Quorum (2 of 3) as the fixed accept rule.** The smallest rule that
-  makes partition double-spend impossible: any two quorums intersect, so
-  a committed payment is always visible to the next quorum. It also
-  gives the minority side a clean behaviour — reject safely — instead of
-  acking and hoping.
+- **Majority quorum as the fixed accept rule** (2 of 3 by default;
+  the cluster generalizes to N nodes with quorum `floor(N/2)+1`, and
+  the partition fault cuts off a seed-chosen minority subset smaller
+  than a quorum). The smallest rule that makes partition double-spend
+  impossible: any two quorums intersect, so a committed payment is
+  always visible to the next quorum. It also gives the minority side
+  a clean behaviour — reject safely — instead of acking and hoping.
+  Even cluster sizes are allowed but waste a node (4 nodes need a
+  quorum of 3, like 5). A single node (`--nodes 1`, quorum 1) cannot
+  be partitioned and cannot survive disk corruption -- there is no
+  replica to recover a corrupted WAL entry from, measured at 19/200
+  fixed-mode seeds, every one a corruption seed. Generalizing to N
+  kept default-3 runs bit-identical (same trace hashes and compare
+  numbers), pinned by `test_nodes.py`.
 - **TrueTime-style interval expiry.** No single clock is trusted. Fixed
   mode syncs clocks to a ±20 ms residual bound and commits only when the
   quorum's time interval proves the deadline has not passed; uncertainty

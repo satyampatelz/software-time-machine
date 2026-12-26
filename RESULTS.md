@@ -81,9 +81,9 @@ python3 cli.py hunt --mode fixed --budget 500
 
 | search | mode | budget (runs) | failures | feature coverage |
 |--------|------|--------------:|---------:|-----------------:|
-| hunt (guided) | buggy | 1000 | **944** | **47/55** |
-| blind sequential | buggy | 1000 | 866 | 44/55 |
-| hunt (guided) | fixed | 500 | **0** | 37/55 |
+| hunt (guided) | buggy | 1000 | **944** | **47/60** |
+| blind sequential | buggy | 1000 | 866 | 44/60 |
+| hunt (guided) | fixed | 500 | **0** | 37/60 |
 
 Features only the hunt reached (buggy): `duplicate-payment-received`,
 `insufficient-reject`, `negative-balance`. Wall time 75.2s for the
@@ -94,7 +94,7 @@ Caveat, stated plainly: the hunt searches a wider input space than
 blind search -- mutated workloads, not just standard seeds at
 40 payments. That is exactly what coverage guidance is for, but it
 means "944 vs 866" is not a same-inputs race; the coverage gap
-(47 vs 44 of 55 features) is the cleaner claim. At budget 200 the
+(47 vs 44 of 60 features) is the cleaner claim. At budget 200 the
 hunt won coverage but not failure count (175 vs 182); at budget 1000
 it wins both.
 
@@ -110,7 +110,7 @@ Does prove, within this model:
   a ledger invariant or a client-history property.
 - The coverage-guided hunt, actively steering toward unexplored
   fault combinations, also found nothing in 500 fixed runs while
-  reaching 37/55 features. (The remaining features are mostly
+  reaching 37/60 features. (The remaining features are mostly
   buggy-only behaviours, e.g. `expired-committed`, that fixed mode
   cannot exhibit by construction.)
 - As a rough statistical bound: 0 failures in 2000 iid seeds puts the
@@ -134,3 +134,36 @@ simulated worlds and the fixed design in 0 of 2000, under a fault
 model harsh enough to break the buggy one almost every time.** That
 is strong evidence the fixes address the modelled failure modes --
 and it is not a guarantee about production.
+
+## Cluster size: 3 vs 5 vs 7 nodes, 500 seeds each
+
+```bash
+python3 cli.py compare --seeds 500 --workers 4            # 3 nodes (quorum 2)
+python3 cli.py compare --seeds 500 --workers 4 --nodes 5  # quorum 3
+python3 cli.py compare --seeds 500 --workers 4 --nodes 7  # quorum 4
+```
+
+| nodes | quorum | buggy broke a rule | buggy history | fixed broke a rule |
+|------:|-------:|-------------------:|--------------:|-------------------:|
+| 3 | 2 | 430/500 (86.0%) | 387/500 | **0/500** |
+| 5 | 3 | 440/500 (88.0%) | 403/500 | **0/500** |
+| 7 | 4 | 459/500 (91.8%) | 411/500 | **0/500** |
+
+The partition fault cuts off a seed-chosen minority subset (smaller
+than a quorum), so the majority side can still commit in fixed mode
+and the minority side provably cannot -- pinned by a targeted test at
+5 nodes. Buggy gets *worse* as the cluster grows: more replicas means
+more stale single-replica reads and more chances for a payment acked
+on one node to be missing from the replica a customer reads. Fixed
+stays at zero at every size. Default 3-node runs are bit-identical to
+before the generalization (same trace hashes, same 430/500), pinned
+by regression tests in `test_nodes.py`.
+
+Degenerate sizes, measured honestly: `--nodes 4` (quorum 3, same as 5
+-- even sizes waste a node) gives buggy 87/100, fixed 0/100.
+`--nodes 1` (quorum 1, partition impossible) gives buggy 112/200 and
+fixed 19/200 -- every fixed failure is a disk-corruption seed: with
+one node there is no replica to recover a corrupted WAL entry from,
+so an acked payment can be lost. With corruption disabled, fixed
+single-node is 0/200. That is exactly the failure replication exists
+to prevent; nodes=1 is a sanity mode, not a safe deployment.
