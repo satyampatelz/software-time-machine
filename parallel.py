@@ -18,15 +18,16 @@ import multiprocessing
 import os
 import time
 
-from cluster import Cluster
+from cluster import Cluster, validate_profile
 
 # Below this many seeds, pool startup costs more than parallelism saves.
 SEQUENTIAL_THRESHOLD = 16
 
 
 def _summarize(seed: int, mode: str, payments: int,
-               nodes: int = 3) -> dict:
-    verdict = Cluster(seed, mode, payments=payments, nodes=nodes).run()
+               nodes: int = 3, profile: str = "uniform") -> dict:
+    verdict = Cluster(seed, mode, payments=payments, nodes=nodes,
+                      profile=profile).run()
     return {
         "seed": seed,
         "ok": verdict["ok"],
@@ -36,10 +37,12 @@ def _summarize(seed: int, mode: str, payments: int,
     }
 
 
-def _evaluate_chunk(task: tuple[list[int], str, int, int]) -> list[dict]:
+def _evaluate_chunk(
+        task: tuple[list[int], str, int, int, str]) -> list[dict]:
     """Top-level (picklable) worker: evaluate one chunk of seeds."""
-    seeds, mode, payments, nodes = task
-    return [_summarize(seed, mode, payments, nodes) for seed in seeds]
+    seeds, mode, payments, nodes, profile = task
+    return [_summarize(seed, mode, payments, nodes, profile)
+            for seed in seeds]
 
 
 def _chunks(seeds: list[int], workers: int) -> list[list[int]]:
@@ -50,12 +53,14 @@ def _chunks(seeds: list[int], workers: int) -> list[list[int]]:
 
 
 def evaluate_seeds(seeds, mode: str, payments: int = 40,
-                   workers: int | None = None, nodes: int = 3) -> dict:
+                   workers: int | None = None, nodes: int = 3,
+                   profile: str = "uniform") -> dict:
     """Evaluate every seed in ``seeds`` for one mode.
 
     Returns a deterministic aggregate, identical for any worker count.
     """
     seed_list = list(seeds)
+    validate_profile(profile)
     if workers is not None and workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
     if workers is None:
@@ -63,11 +68,11 @@ def evaluate_seeds(seeds, mode: str, payments: int = 40,
     workers = max(1, min(workers, len(seed_list) or 1))
 
     if workers == 1 or len(seed_list) < SEQUENTIAL_THRESHOLD:
-        summaries = [_summarize(s, mode, payments, nodes)
+        summaries = [_summarize(s, mode, payments, nodes, profile)
                      for s in seed_list]
         used_workers = 1
     else:
-        tasks = [(chunk, mode, payments, nodes)
+        tasks = [(chunk, mode, payments, nodes, profile)
                  for chunk in _chunks(seed_list, workers)]
         # fork where available: workers inherit the imported modules,
         # so startup is cheap and no re-import surprises in tests.
@@ -85,6 +90,7 @@ def evaluate_seeds(seeds, mode: str, payments: int = 40,
     return {
         "mode": mode,
         "nodes": nodes,
+        "profile": profile,
         "total": len(summaries),
         "failures": len(failures),
         "failure_seeds": [s["seed"] for s in failures],
@@ -99,12 +105,14 @@ def evaluate_seeds(seeds, mode: str, payments: int = 40,
 
 def compare_modes(seeds: int, payments: int = 40,
                   workers: int | None = None,
-                  nodes: int = 3) -> dict[str, dict]:
+                  nodes: int = 3,
+                  profile: str = "uniform") -> dict[str, dict]:
     """Buggy vs fixed over seeds 0..seeds-1, aggregated deterministically."""
     if seeds < 0:
         raise ValueError(f"seeds must be >= 0, got {seeds}")
     return {mode: evaluate_seeds(range(seeds), mode, payments,
-                                     workers, nodes=nodes)
+                                     workers, nodes=nodes,
+                                     profile=profile)
             for mode in ("buggy", "fixed")}
 
 

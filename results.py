@@ -17,7 +17,7 @@ import multiprocessing
 import os
 import re
 
-from cluster import Cluster
+from cluster import Cluster, validate_profile
 
 # Display order for reports: ledger safety first, then what the
 # customer saw (history), then anything unclassified.
@@ -71,8 +71,9 @@ def classify_problem(problem: str) -> str:
 
 
 def _summarize(seed: int, mode: str, payments: int,
-               nodes: int = 3) -> dict:
-    verdict = Cluster(seed, mode, payments=payments, nodes=nodes).run()
+               nodes: int = 3, profile: str = "uniform") -> dict:
+    verdict = Cluster(seed, mode, payments=payments, nodes=nodes,
+                      profile=profile).run()
     classes = [classify_problem(p) for p in verdict["problems"]]
     return {
         "seed": seed,
@@ -83,9 +84,10 @@ def _summarize(seed: int, mode: str, payments: int,
     }
 
 
-def _chunk(task: tuple[list[int], str, int, int]) -> list[dict]:
-    seeds, mode, payments, nodes = task
-    return [_summarize(seed, mode, payments, nodes) for seed in seeds]
+def _chunk(task: tuple[list[int], str, int, int, str]) -> list[dict]:
+    seeds, mode, payments, nodes, profile = task
+    return [_summarize(seed, mode, payments, nodes, profile)
+            for seed in seeds]
 
 
 def aggregate(summaries: list[dict]) -> dict:
@@ -114,10 +116,12 @@ def aggregate(summaries: list[dict]) -> dict:
 
 
 def breakdown(seeds: int, mode: str = "buggy", payments: int = 40,
-              workers: int | None = None, nodes: int = 3) -> dict:
+              workers: int | None = None, nodes: int = 3,
+              profile: str = "uniform") -> dict:
     """Run seeds 0..seeds-1 for one mode and break failures down by kind."""
     if seeds < 0:
         raise ValueError(f"seeds must be >= 0, got {seeds}")
+    validate_profile(profile)
     if workers is not None and workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
     seed_list = list(range(seeds))
@@ -126,12 +130,13 @@ def breakdown(seeds: int, mode: str = "buggy", payments: int = 40,
     workers = max(1, min(workers, len(seed_list) or 1))
 
     if workers == 1 or len(seed_list) < 16:
-        summaries = [_summarize(s, mode, payments, nodes)
+        summaries = [_summarize(s, mode, payments, nodes, profile)
                      for s in seed_list]
         used = 1
     else:
         size = max(1, -(-len(seed_list) // (workers * 4)))
-        tasks = [(seed_list[i:i + size], mode, payments, nodes)
+        tasks = [(seed_list[i:i + size], mode, payments, nodes,
+                  profile)
                  for i in range(0, len(seed_list), size)]
         ctx = (multiprocessing.get_context("fork")
                if "fork" in multiprocessing.get_all_start_methods()
@@ -142,7 +147,8 @@ def breakdown(seeds: int, mode: str = "buggy", payments: int = 40,
 
     result = aggregate(summaries)
     result.update({"mode": mode, "payments": payments,
-                   "workers": used, "nodes": nodes})
+                   "workers": used, "nodes": nodes,
+                   "profile": profile})
     return result
 
 
@@ -152,7 +158,8 @@ def format_breakdown(result: dict) -> str:
     lines = [
         f"mode={result['mode']} seeds={total} "
         f"payments/run={result['payments']} workers={result['workers']} "
-        f"nodes={result.get('nodes', 3)}",
+        f"nodes={result.get('nodes', 3)} "
+        f"profile={result.get('profile', 'uniform')}",
         f"failing seeds: {failures}/{total} "
         f"({100 * failures / total:.1f}% of seeds)" if total else
         "failing seeds: 0/0",
