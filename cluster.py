@@ -3,25 +3,49 @@
 Two modes, same workload, same faults:
 
 * ``buggy`` -- every node accepts payments on its own: check the balance,
-  debit later, replicate best-effort, no idempotency key. This is how
-  real systems double-spend during a network partition.
+  debit later, replicate best-effort, no idempotency key, trust its own
+  (skewed) clock for payment expiry, and replay its WAL on restart
+  without checking it. This is how real systems double-spend during a
+  network partition, accept expired payments, and resurrect corrupted
+  disk state.
 * ``fixed`` -- a payment commits only with a quorum (2 of 3 nodes
   reachable), check-and-debit is atomic, every payment has an
-  idempotency key, and the write-ahead log (WAL) on disk survives a
-  crash so a restarted node recovers its exact state.
+  idempotency key, clocks are synced (small residual offset) and expiry
+  is decided from the quorum's time interval -- commit only when even
+  the latest possible true time is before the deadline -- and every WAL
+  entry carries a checksum that is verified on restart, with corrupted
+  entries discarded and recovered from peers.
 
 Faults injected from the seed: network delay, message drop, duplicate
-delivery, a network partition that later heals, and node crash/restart.
+delivery, a network partition that later heals, node crash/restart,
+clock skew, a long node pause (GC-style freeze; messages queue and
+burst out on wake), and disk corruption of one WAL entry just before
+the crash.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+from dataclasses import dataclass, field, replace
+from typing import Callable
 
 from engine import Engine
 
 ACCOUNTS = ["ram", "asha", "vikram", "priya", "kabir"]
 START_BALANCE = 10000
+
+# Payment expiry model: a payment is issued at ``at_ms`` with a deadline
+# PAYMENT_TTL_MS later, and spends a seed-chosen 0..MAX_TRANSIT_MS in
+# transit, so some payments genuinely arrive expired. A node's raw clock
+# can be off by up to MAX_CLOCK_SKEW_MS; fixed mode syncs clocks, leaving
+# a residual offset of at most SYNCED_SKEW_BOUND_MS, and decides expiry
+# from the quorum time interval [latest reading - bound,
+# earliest reading + bound] (TrueTime style): safety never depends on
+# any single clock being right.
+PAYMENT_TTL_MS = 220
+MAX_TRANSIT_MS = 250
+MAX_CLOCK_SKEW_MS = 200
+SYNCED_SKEW_BOUND_MS = 20
 
 # Every coverage feature a run can exercise. hunt.py keeps seeds /
 # workloads that discover new ones, coverage-guided-fuzzing style.
@@ -40,6 +64,16 @@ FEATURES = frozenset({
     "replica-divergence", "divergence-3way",
     "negative-balance", "double-apply",
     "convergence-failure", "converged", "sync-repaired",
+    # B3 faults: clock skew + expiry, long pause, disk corruption.
+    "clock-skew", "clock-skew-large",
+    "expired-accepted-skew", "valid-rejected-skew",
+    "expiry-reject-local-clock", "expiry-reject-quorum",
+    "expiry-uncertain-reject", "expired-committed",
+    "node-paused", "payment-queued-pause", "debit-queued-pause",
+    "replication-queued-pause", "pause-wake-burst",
+    "disk-corruption", "corruption-noop",
+    "checksum-mismatch-detected", "corruption-recovered-from-peers",
+    "corruption-replayed",
 })
 
 
@@ -56,9 +90,29 @@ def fault_schedule(seed: int) -> dict:
     victim = rng.randrange(3)
     crash_at = rng.randint(80, 250)
     restart_at = crash_at + rng.randint(50, 150)
+    # B3 faults, drawn after the original schedule so the partition /
+    # crash timeline for a seed is unchanged from earlier batches.
+    clock_skews = [rng.randint(-MAX_CLOCK_SKEW_MS, MAX_CLOCK_SKEW_MS)
+                   for _ in range(3)]
+    synced_skews = [rng.randint(-SYNCED_SKEW_BOUND_MS, SYNCED_SKEW_BOUND_MS)
+                    for _ in range(3)]
+    pause_node = rng.randrange(3)
+    pause_start = rng.randint(60, 200)
+    pause_end = pause_start + rng.randint(100, 250)
     return {"cut_node": cut, "partition_start": start,
             "partition_heal": heal, "crash_node": victim,
-            "crash_at": crash_at, "restart_at": restart_at}
+            "crash_at": crash_at, "restart_at": restart_at,
+            "clock_skews": clock_skews, "synced_skews": synced_skews,
+            "pause_node": pause_node, "pause_start": pause_start,
+            "pause_end": pause_end,
+            # One WAL entry on the crash victim's disk is corrupted
+            # just before it crashes, so restart must face it.
+            "corruption_node": victim,
+            "corruption_at": max(1, crash_at - 5),
+            # Disk corruption is rare in real life; injecting it in
+            # every run would saturate the buggy failure rate and hide
+            # the other faults. About a fifth of seeds get it.
+            "corruption_enabled": rng.random() < 0.2}
 
 
 @dataclass(frozen=True)
@@ -72,6 +126,19 @@ class Payment:
     amount: int
     node_id: int
     at_ms: int
+    # Expiry deadline in true time. None = issued at at_ms with the
+    # standard TTL, so retiming a payment (hunt mutations) moves its
+    # deadline with it.
+    expires_at_ms: int | None = None
+    # Transit time override; None = this payment's seeded transit fate.
+    # Targeted tests set it to place arrival exactly vs the deadline.
+    transit_ms: int | None = None
+
+    @property
+    def deadline_ms(self) -> int:
+        if self.expires_at_ms is not None:
+            return self.expires_at_ms
+        return self.at_ms + PAYMENT_TTL_MS
 
 
 def generate_workload(seed: int, payments: int) -> list[Payment]:
@@ -102,6 +169,22 @@ class Entry:
     sender: str
     receiver: str
     amount: int
+    # Integrity checksum over the entry's fields, written with the entry
+    # to disk. If the disk flips a field later, the checksum no longer
+    # matches -- that is how fixed mode detects corruption on restart.
+    checksum: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.checksum:
+            self.checksum = self.compute_checksum()
+
+    def compute_checksum(self) -> str:
+        raw = (f"{self.seq}:{self.payment_id}:{self.sender}:"
+               f"{self.receiver}:{self.amount}")
+        return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+    def checksum_ok(self) -> bool:
+        return self.checksum == self.compute_checksum()
 
 
 @dataclass
@@ -112,6 +195,17 @@ class Node:
     applied: set[str] = field(default_factory=set)
     apply_count: dict[str, int] = field(default_factory=dict)
     alive: bool = True
+    clock_skew_ms: int = 0       # raw local clock offset (buggy trusts it)
+    synced_skew_ms: int = 0      # residual offset after clock sync (fixed)
+    paused: bool = False         # long GC-style freeze
+    # Messages that arrived while paused, in arrival order. They are
+    # delivered in a burst when the node wakes.
+    pause_queue: list[tuple[str, Callable[[], str]]] = field(
+        default_factory=list)
+
+    def local_now(self, true_now: int, synced: bool) -> int:
+        return true_now + (self.synced_skew_ms if synced
+                           else self.clock_skew_ms)
 
     def apply(self, entry: Entry, idempotent: bool) -> str:
         if entry in self.wal:
@@ -123,15 +217,29 @@ class Node:
         self.applied.add(entry.payment_id)
         self.apply_count[entry.payment_id] = self.apply_count.get(entry.payment_id, 0) + 1
         if entry not in self.wal:
-            self.wal.append(entry)
+            # Each node keeps its own copy on its own disk: corrupting
+            # one node's WAL must not corrupt the others'.
+            self.wal.append(replace(entry))
         return f"applied {entry.payment_id}: {entry.sender}->{entry.receiver} {entry.amount}"
 
     def crash(self) -> str:
         self.alive = False
         return f"node {self.node_id} CRASHED"
 
-    def restart(self) -> str:
-        # Recover from disk: replay the WAL from the starting balances.
+    def restart(self, verify_checksum: bool = False) -> tuple[str, list[Entry]]:
+        """Recover from disk: replay the WAL from the starting balances.
+
+        With ``verify_checksum`` (fixed mode), entries whose checksum
+        does not match their fields are quarantined -- removed from the
+        WAL and returned so the caller can recover them from peers --
+        instead of being replayed. Buggy mode replays whatever is on
+        disk, corrupted or not.
+        """
+        corrupted = [e for e in self.wal if not e.checksum_ok()]
+        if verify_checksum and corrupted:
+            self.wal = [e for e in self.wal if e.checksum_ok()]
+        else:
+            corrupted = corrupted if not verify_checksum else []
         self.balances = {name: START_BALANCE for name in ACCOUNTS}
         self.applied = set()
         self.apply_count = {}
@@ -141,23 +249,37 @@ class Node:
             self.applied.add(entry.payment_id)
             self.apply_count[entry.payment_id] = 1
         self.alive = True
-        return f"node {self.node_id} restarted, recovered {len(self.wal)} WAL entries"
+        note = (f", quarantined {len(corrupted)} corrupted WAL entries"
+                if verify_checksum and corrupted else "")
+        return (f"node {self.node_id} restarted, recovered "
+                f"{len(self.wal)} WAL entries{note}", corrupted)
 
 
 class Cluster:
     def __init__(self, seed: int, mode: str, payments: int = 40,
-                 workload: list[Payment] | None = None) -> None:
+                 workload: list[Payment] | None = None,
+                 faults: dict | None = None) -> None:
         assert mode in ("buggy", "fixed")
         self.mode = mode
         self.fixed = mode == "fixed"
         self.engine = Engine(seed)
+        self.engine.stats.update({"queued": 0, "corrupted": 0,
+                                  "expired_accepted": 0,
+                                  "expiry_rejected": 0})
+        # Fault timeline: seed-derived, with optional overrides so tests
+        # can aim one fault at a time (targeted scenarios).
+        self.faults = {**fault_schedule(seed), **(faults or {})}
         self.nodes = [
-            Node(i, {name: START_BALANCE for name in ACCOUNTS}) for i in range(3)
+            Node(i, {name: START_BALANCE for name in ACCOUNTS},
+                 clock_skew_ms=self.faults["clock_skews"][i],
+                 synced_skew_ms=self.faults["synced_skews"][i])
+            for i in range(3)
         ]
         self.partition: set[int] | None = None  # nodes cut off from the rest
         self._seq = 0
         self.committed: dict[str, Entry] = {}
         self.rejected = 0
+        self.expired_committed: list[str] = []
         self.features: set[str] = set()  # coverage exercised by this run
         self._seen_pids: set[str] = set()
         # An explicit workload (e.g. a shrunk subset) is replayed as-is;
@@ -169,9 +291,11 @@ class Cluster:
 
     # -- topology ------------------------------------------------------
     def reachable(self, from_node: int) -> list[Node]:
+        """Nodes that can answer right now: alive, not paused (a frozen
+        node cannot ack a quorum), and on the same side of a partition."""
         out = []
         for node in self.nodes:
-            if not node.alive:
+            if not node.alive or node.paused:
                 continue
             if self.partition is not None:
                 if (from_node in self.partition) != (node.node_id in self.partition):
@@ -182,31 +306,119 @@ class Cluster:
     # -- workload ------------------------------------------------------
     def _build_workload(self) -> None:
         for p in self.workload:
+            # Transit time is this payment's own seeded fate: issued at
+            # at_ms, delivered transit_ms later, deadline in between for
+            # some payments -- those arrive genuinely expired. Most
+            # payments are fast; a slow tail (retries, congestion) is
+            # what crosses the deadline.
+            rng = self.engine.rng_for(f"payment:{p.payment_id}:transit")
+            transit = p.transit_ms if p.transit_ms is not None else (
+                rng.randint(0, 100) if rng.random() < 0.95
+                else rng.randint(100, MAX_TRANSIT_MS + 70))
             self.engine.schedule(
-                p.at_ms,
+                p.at_ms + transit,
                 f"client->{p.node_id} {p.payment_id} "
-                f"{p.sender}->{p.receiver} {p.amount}",
+                f"{p.sender}->{p.receiver} {p.amount} "
+                f"(deadline {p.deadline_ms}ms)",
                 lambda p=p: self._receive(
-                    p.payment_id, p.sender, p.receiver, p.amount, p.node_id),
+                    p.payment_id, p.sender, p.receiver, p.amount, p.node_id,
+                    p.deadline_ms),
             )
 
     def _build_faults(self) -> None:
         # Fault schedule has its own RNG stream: it depends only on the
         # seed, never on how many payments the workload contains.
-        sched = fault_schedule(self.engine.seed)
+        sched = self.faults
         cut = sched["cut_node"]
         victim = sched["crash_node"]
+        skews = sched["clock_skews"]
+        self.engine.schedule(
+            0, "clock skew offsets",
+            lambda: self._announce_skew(skews, sched["synced_skews"]))
         self.engine.schedule(sched["partition_start"],
                              f"PARTITION node {cut} cut off",
                              lambda: self._set_partition({cut}))
         self.engine.schedule(sched["partition_heal"], "partition HEALS",
                              lambda: self._set_partition(None))
+        pause_node = sched["pause_node"]
+        self.engine.schedule(
+            sched["pause_start"],
+            f"PAUSE node {pause_node} freezes (long GC pause)",
+            lambda: self._pause(pause_node, sched["pause_end"]))
+        self.engine.schedule(
+            sched["pause_end"], f"node {pause_node} WAKES from pause",
+            lambda: self._wake(pause_node))
+        if sched["corruption_enabled"]:
+            self.engine.schedule(
+                sched["corruption_at"],
+                f"DISK CORRUPTION node {sched['corruption_node']} WAL",
+                lambda: self._corrupt(sched["corruption_node"]))
         self.engine.schedule(sched["crash_at"], f"crash node {victim}",
                              lambda: self._crash(victim))
         self.engine.schedule(sched["restart_at"], f"restart node {victim}",
                              lambda: self._restart(victim))
-        # Final sync after everything settles.
-        self.engine.schedule(900, "final sync (anti-entropy)", self._sync)
+        # Final sync after everything settles (latest arrival ~650ms,
+        # queued bursts and replication well before this; fault-window
+        # overrides in targeted tests can push it later).
+        sync_at = max(1500, sched["pause_end"] + 500,
+                      sched["restart_at"] + 500,
+                      sched["partition_heal"] + 500)
+        self.engine.schedule(sync_at, "final sync (anti-entropy)", self._sync)
+
+    def _announce_skew(self, skews: list[int],
+                       synced_skews: list[int]) -> str:
+        self.features.add("clock-skew")
+        if any(abs(s) >= 150 for s in skews):
+            self.features.add("clock-skew-large")
+        return (f"raw offsets {skews}ms; "
+                f"after sync (fixed mode) {synced_skews}ms")
+
+    def _pause(self, node_id: int, until: int) -> str:
+        self.features.add("node-paused")
+        self.nodes[node_id].paused = True
+        return f"node {node_id} frozen until t={until}ms, messages will queue"
+
+    def _wake(self, node_id: int) -> str:
+        node = self.nodes[node_id]
+        node.paused = False
+        queued = node.pause_queue
+        node.pause_queue = []
+        if queued:
+            self.features.add("pause-wake-burst")
+        # Burst delivery in arrival order, 1ms apart.
+        for i, (name, action) in enumerate(queued):
+            self.engine.schedule(self.engine.now + i, name, action)
+        return f"node {node_id} awake, {len(queued)} queued messages burst out"
+
+    def _queue_if_paused(self, node: Node, name: str,
+                         action: Callable[[], str], feature: str) -> bool:
+        """Queue a message for a frozen node. Returns True if queued."""
+        if not node.paused:
+            return False
+        self.features.add(feature)
+        self.engine.stats["queued"] += 1
+        node.pause_queue.append((name, action))
+        return True
+
+    def _corrupt(self, node_id: int) -> str:
+        """Flip one WAL entry's amount on one node's disk.
+
+        The entry's checksum is left untouched, so it no longer matches
+        the fields -- detectable by anyone who checks, invisible to
+        anyone who does not.
+        """
+        node = self.nodes[node_id]
+        if not node.wal:
+            self.features.add("corruption-noop")
+            return f"node {node_id} WAL empty, nothing to corrupt"
+        rng = self.engine.rng_for("corruption")
+        entry = node.wal[rng.randrange(len(node.wal))]
+        old = entry.amount
+        entry.amount = old + 500
+        self.features.add("disk-corruption")
+        self.engine.stats["corrupted"] += 1
+        return (f"node {node_id} WAL entry {entry.payment_id} amount "
+                f"{old} -> {entry.amount} on disk (checksum now stale)")
 
     def _crash(self, node_id: int) -> str:
         self.features.add("crash")
@@ -218,7 +430,33 @@ class Cluster:
     def _restart(self, node_id: int) -> str:
         node = self.nodes[node_id]
         self.features.add("restart-recovery" if node.wal else "restart-empty")
-        return node.restart()
+        message, corrupted = node.restart(verify_checksum=self.fixed)
+        if corrupted and self.fixed:
+            # Checksum caught the disk corruption: the bad entry was
+            # quarantined, now fetch the true entry from peers.
+            self.features.add("checksum-mismatch-detected")
+            recovered = 0
+            for bad in corrupted:
+                true_entry = self.committed.get(bad.payment_id)
+                if true_entry is None:
+                    continue
+                peers = [n for n in self.reachable(node_id)
+                         if n is not node
+                         and bad.payment_id in n.applied]
+                if peers:
+                    node.apply(true_entry, idempotent=True)
+                    recovered += 1
+            if recovered:
+                self.features.add("corruption-recovered-from-peers")
+            message += (f"; checksum mismatch detected, recovered "
+                        f"{recovered}/{len(corrupted)} from peers")
+        elif corrupted:
+            # Buggy mode never checks: the corrupted amount was replayed
+            # into balances and this replica now disagrees with the rest.
+            self.features.add("corruption-replayed")
+            message += (f"; replayed {len(corrupted)} corrupted entries "
+                        f"unchecked")
+        return message
 
     def _set_partition(self, partition: set[int] | None) -> str:
         if partition is None and self.partition is not None:
@@ -230,7 +468,19 @@ class Cluster:
 
     # -- payment path --------------------------------------------------
     def _receive(self, pid: str, sender: str, receiver: str, amount: int,
-                 node_id: int) -> str:
+                 node_id: int, deadline_ms: int) -> str:
+        node = self.nodes[node_id]
+        if node.paused:
+            # Frozen node: the message queues and is only seen on wake,
+            # by which time it may be expired and the world has moved on.
+            name = (f"client->{node_id} {pid} {sender}->{receiver} "
+                    f"{amount} (queued during pause)")
+            self._queue_if_paused(
+                node, name,
+                lambda: self._receive(pid, sender, receiver, amount,
+                                      node_id, deadline_ms),
+                "payment-queued-pause")
+            return f"node {node_id} paused, payment queued"
         self.features.add("payment-received")
         if pid in self._seen_pids:
             self.features.add("duplicate-payment-received")
@@ -242,16 +492,18 @@ class Cluster:
             self.features.add("partitioned-node-payment"
                               if node_id in self.partition
                               else "majority-side-payment")
-        node = self.nodes[node_id]
         if not node.alive:
             self.features.add("node-down-reject")
             self.rejected += 1
             return f"node {node_id} is down, payment lost"
         if self.fixed:
-            return self._receive_fixed(pid, sender, receiver, amount, node)
-        return self._receive_buggy(pid, sender, receiver, amount, node)
+            return self._receive_fixed(pid, sender, receiver, amount, node,
+                                       deadline_ms)
+        return self._receive_buggy(pid, sender, receiver, amount, node,
+                                   deadline_ms)
 
-    def _receive_fixed(self, pid, sender, receiver, amount, node) -> str:
+    def _receive_fixed(self, pid, sender, receiver, amount, node,
+                       deadline_ms: int) -> str:
         peers = self.reachable(node.node_id)
         if len(peers) < 2:
             self.features.add("quorum-reject")
@@ -260,6 +512,27 @@ class Cluster:
         if pid in self.committed:
             self.features.add("duplicate-ignored")
             return "duplicate ignored (idempotency key)"
+        # Expiry from the quorum's time interval, never one clock: each
+        # synced reading is within SYNCED_SKEW_BOUND_MS of true time, so
+        # true time lies in [latest reading - bound,
+        # earliest reading + bound]. Commit only if even the latest
+        # possible true time is before the deadline; if the interval
+        # straddles the deadline, reject safely rather than guess.
+        readings = [peer.local_now(self.engine.now, synced=True)
+                    for peer in peers]
+        earliest = max(readings) - SYNCED_SKEW_BOUND_MS
+        latest = min(readings) + SYNCED_SKEW_BOUND_MS
+        if latest > deadline_ms:
+            self.rejected += 1
+            self.engine.stats["expiry_rejected"] += 1
+            if earliest > deadline_ms:
+                self.features.add("expiry-reject-quorum")
+                return (f"expired: quorum time interval "
+                        f"[{earliest},{latest}] past deadline {deadline_ms}")
+            self.features.add("expiry-uncertain-reject")
+            return (f"expiry uncertain: quorum time interval "
+                    f"[{earliest},{latest}] straddles deadline "
+                    f"{deadline_ms}, rejected safely")
         # Quorum catch-up: peers exchange WALs before deciding, so the
         # balance check sees every previously committed entry. Any two
         # quorums intersect, so no committed entry can be missing here.
@@ -279,6 +552,9 @@ class Cluster:
         self._seq += 1
         entry = Entry(self._seq, pid, sender, receiver, amount)
         self.committed[pid] = entry
+        if self.engine.now > deadline_ms:  # interval check forbids this
+            self.features.add("expired-committed")
+            self.expired_committed.append(pid)
         for peer in peers:
             peer.apply(entry, idempotent=True)
         self.features.add("payment-committed")
@@ -287,9 +563,27 @@ class Cluster:
             self.features.add("commit-during-partition")
         return f"committed with quorum {len(peers)}/3 (seq {entry.seq})"
 
-    def _receive_buggy(self, pid, sender, receiver, amount, node) -> str:
+    def _receive_buggy(self, pid, sender, receiver, amount, node,
+                       deadline_ms: int) -> str:
         # Bug 1: check now, debit later. Bug 2: no idempotency.
         # Bug 3: any node accepts alone, partition or not.
+        # Bug 4: expiry decided by this node's own skewed clock. A clock
+        # running behind accepts payments that already expired; a clock
+        # running ahead rejects payments that are still valid.
+        local_now = node.local_now(self.engine.now, synced=False)
+        truly_expired = self.engine.now > deadline_ms
+        if local_now > deadline_ms:
+            self.features.add("expiry-reject-local-clock")
+            if not truly_expired:
+                self.features.add("valid-rejected-skew")
+            self.rejected += 1
+            self.engine.stats["expiry_rejected"] += 1
+            return (f"rejected as expired by local clock "
+                    f"(local {local_now}ms, deadline {deadline_ms}ms, "
+                    f"skew {node.clock_skew_ms:+d}ms)")
+        if truly_expired:
+            self.features.add("expired-accepted-skew")
+            self.engine.stats["expired_accepted"] += 1
         if node.balances[sender] < amount:
             self.features.add("insufficient-reject")
             self.rejected += 1
@@ -301,7 +595,8 @@ class Cluster:
         delay = rng.randint(0, 30)
         self.engine.after(
             delay, f"node {node.node_id} debits {pid}",
-            lambda: self._buggy_apply(pid, sender, receiver, amount, node, 0),
+            lambda: self._buggy_apply(pid, sender, receiver, amount, node, 0,
+                                      truly_expired),
         )
         # The network may also deliver this payment a second time.
         if rng.random() < 0.01:
@@ -310,18 +605,31 @@ class Cluster:
             self.engine.after(
                 delay + rng.randint(1, 20),
                 f"node {node.node_id} debits {pid} (duplicate delivery)",
-                lambda: self._buggy_apply(pid, sender, receiver, amount, node, 1),
+                lambda: self._buggy_apply(pid, sender, receiver, amount,
+                                          node, 1, truly_expired),
             )
         return f"approved on local balance {node.balances[sender]}, debit in {delay}ms"
 
     def _buggy_apply(self, pid, sender, receiver, amount, node,
-                     apply_index: int) -> str:
+                     apply_index: int, truly_expired: bool = False) -> str:
+        if node.paused:
+            # The debit itself freezes with the node and bursts out on
+            # wake, acting on the stale approval from before the pause.
+            self._queue_if_paused(
+                node, f"node {node.node_id} debits {pid} (queued in pause)",
+                lambda: self._buggy_apply(pid, sender, receiver, amount,
+                                          node, apply_index, truly_expired),
+                "debit-queued-pause")
+            return f"node {node.node_id} paused, debit queued"
         if not node.alive:
             self.features.add("debit-lost-node-down")
             return f"node {node.node_id} down, debit lost"
         self._seq += 1
         entry = Entry(self._seq, pid, sender, receiver, amount)
         self.committed.setdefault(pid, entry)
+        if truly_expired:
+            self.features.add("expired-committed")
+            self.expired_committed.append(pid)
         result = node.apply(entry, idempotent=False)
         self.features.add("payment-committed")
         if self.partition is not None:
@@ -329,8 +637,15 @@ class Cluster:
         # Best-effort replication: messages can be dropped. Each
         # (payment, apply, peer) decision has its own RNG, so which
         # peers happen to be reachable cannot shift another peer's fate.
-        for peer in self.reachable(node.node_id):
+        # Messages are sent to every peer on this side of a partition,
+        # even a paused or down one -- a paused peer queues them and
+        # they burst in on wake, acting on stale state.
+        for peer in self.nodes:
             if peer is node:
+                continue
+            if self.partition is not None and \
+                    (node.node_id in self.partition) != \
+                    (peer.node_id in self.partition):
                 continue
             rng = self.engine.rng_for(
                 f"payment:{pid}:apply:{apply_index}:replicate:{peer.node_id}")
@@ -346,6 +661,14 @@ class Cluster:
         return result
 
     def _replicate(self, peer, entry) -> str:
+        if peer.paused:
+            self._queue_if_paused(
+                peer,
+                f"replicate {entry.payment_id} -> node {peer.node_id} "
+                f"(queued in pause)",
+                lambda: self._replicate(peer, entry),
+                "replication-queued-pause")
+            return f"peer {peer.node_id} paused, replication queued"
         if not peer.alive:
             self.features.add("replication-lost-peer-down")
             return "peer down, replication lost"
@@ -360,8 +683,22 @@ class Cluster:
         entries = sorted(self.committed.values(), key=lambda e: e.seq)
         notes = []
         for node in self.nodes:
+            if self.fixed:
+                # WAL scrub: a corrupted on-disk copy that never went
+                # through a restart is still caught by its checksum and
+                # replaced with the committed entry.
+                for bad in [e for e in node.wal if not e.checksum_ok()]:
+                    self.features.add("checksum-mismatch-detected")
+                    node.wal.remove(bad)
+                    true_entry = self.committed.get(bad.payment_id)
+                    if true_entry is not None and true_entry not in node.wal:
+                        node.wal.append(replace(true_entry))
+                        self.features.add("corruption-recovered-from-peers")
             if not node.alive:
-                node.restart()
+                # Same restart path as the scheduled restart, checksum
+                # verification included; sync below then repairs any
+                # quarantined entry from the committed set.
+                self._restart(node.node_id)
             for entry in entries:
                 if entry.payment_id not in node.applied:
                     self.features.add("sync-repaired")
@@ -401,6 +738,15 @@ class Cluster:
                 if count > 1:
                     problems.append(
                         f"node {node.node_id}: {pid} applied {count} times")
+            for entry in node.wal:
+                if not entry.checksum_ok():
+                    problems.append(
+                        f"node {node.node_id}: WAL entry "
+                        f"{entry.payment_id} checksum mismatch "
+                        f"(disk corruption undetected)")
+        for pid in sorted(set(self.expired_committed)):
+            problems.append(
+                f"expired payment {pid} committed after its deadline")
         snapshots = [tuple(sorted(n.balances.items())) for n in self.nodes]
         if len(set(snapshots)) != 1:
             self.features.add("convergence-failure")
@@ -417,5 +763,13 @@ class Cluster:
             "trace_hash": self.engine.trace_hash(),
             "stats": self.engine.stats,
             "features": sorted(self.features),
+            "faults": {
+                "clock_skews": self.faults["clock_skews"],
+                "pause_node": self.faults["pause_node"],
+                "pause_window": [self.faults["pause_start"],
+                                 self.faults["pause_end"]],
+                "corruption_node": self.faults["corruption_node"],
+                "corruption_at": self.faults["corruption_at"],
+            },
             "final_balances": self.nodes[0].balances,
         }
