@@ -211,9 +211,9 @@ build VM (4 vCPUs, shared/throttled -- numbers vary run to run):
 
 ```
 workers  seeds/sec  events/sec  speedup
-      1       94        9800    1.00x
-      2      111       11500    1.32x
-      4      104       10900    1.11x
+      1       71        7400    1.00x
+      2       84        8700    1.24x
+      4      99       10400    1.56x
 ```
 
 These timings include the serializability checker on every run:
@@ -224,13 +224,34 @@ CPUs are shared, so parallel speedup here
 is well below the worker count (observed 1.0x-1.6x across runs); the
 parallel code itself adds no synchronization -- seeds are independent
 -- so dedicated cores should scale much closer to linear. That last
-part is an expectation, not a measurement. One optimization is
-measured: gossip used to recompute every WAL entry's sha256 checksum
-on every round (1.28M calls per 400 runs in the profile); memoizing
-the verdict per entry, keyed by the checksummed fields so disk
-corruption still invalidates it, took sequential throughput from
-~29 to ~45 seeds/sec (buggy) and ~41 to ~61 (fixed) with verdicts,
-features, and trace hashes bit-identical over 200 seeds per mode.
+part is an expectation, not a measurement. (An earlier session on a
+quieter VM measured 94 seeds/sec at 1 worker; the table above is the
+current session's median, and the before/after comparison below was
+measured back-to-back in one session so the ratio is meaningful
+even though the absolute numbers drift with VM load.)
+
+Two optimization passes are measured. First, gossip used to
+recompute every WAL entry's sha256 checksum on every round (1.28M
+calls per 400 runs in the profile); memoizing the verdict per entry,
+keyed by the checksummed fields so disk corruption still
+invalidates it, took sequential throughput from ~29 to ~45
+seeds/sec (buggy) and ~41 to ~61 (fixed). Second, a profile-driven
+pass over the whole run path: the WAL union in gossip is computed
+once per reachable peer set instead of once per node, duplicate
+replication is answered from a per-node WAL seq index instead of a
+list scan with dataclass equality, the per-event coverage observer
+is O(nodes) with a maintained max apply count, quorum catch-up
+returns the seq gaps from its own scan instead of rescanning,
+seed derivation is cached (buggy/fixed and hunt/shrink replays
+re-derive the same streams), and the serializability search keeps
+balances in an indexed list. Function calls per 300 runs fell from
+8.5M to 3.6M in the profile. Same-session medians: bench
+1 worker 42 -> 71 seeds/sec, 2 workers 61 -> 84, 4 workers
+68 -> 99; an interleaved old-vs-new sequential A/B (300 runs,
+alternating, median of 3 each) measured 49 -> 79 runs/sec, about
+1.6x. Verdicts, features, and trace hashes are bit-identical:
+compare 500 still buggy 455/500 (history 430/500), fixed 0/500,
+and the full test suite passes unchanged.
 
 ## HTML report: debug one seed visually
 

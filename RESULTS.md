@@ -34,6 +34,37 @@ judges a stricter property than the earlier history checks, so more
 buggy seeds are caught. The buggy system did not change; fixed
 stayed at 0.
 
+## Speed: bench, before/after the performance pass
+
+```bash
+python3 cli.py bench --seeds 150 --workers 1,2,4
+```
+
+150 seeds per mode x 2 modes, 40 payments per run, pool startup
+included, median of 3 runs each, measured back-to-back in one
+session on the shared 4-vCPU VM (absolute numbers drift with VM
+load -- an earlier quieter session saw 94 seeds/sec at 1 worker --
+so the before/after ratio is the claim, not the absolutes):
+
+| workers | before seeds/sec | after seeds/sec |
+|--------:|-----------------:|----------------:|
+| 1 | 42 | 71 |
+| 2 | 61 | 84 |
+| 4 | 68 | 99 |
+
+An interleaved old-vs-new sequential A/B (300 runs = 150 seeds x
+both modes, alternating old/new code, median of 3 each) measured
+49 -> 79 runs/sec, about 1.6x. Profile function calls per 300 runs
+fell from 8.5M to 3.6M. What changed: gossip computes its WAL union
+once per reachable peer set instead of once per node; duplicate
+replication is answered from a per-node WAL seq index instead of a
+list scan; the per-event coverage observer is O(nodes); quorum
+catch-up returns seq gaps from its own scan; seed derivation is
+cached; the serializability search uses indexed list balances.
+Behaviour is bit-identical: trace hashes for seeds 0/42 in both
+modes unchanged, compare 500 still buggy 455/500 (history
+430/500), fixed 0/500, full suite 196/196 pass.
+
 ## Failure-kind breakdown, buggy, 2000 seeds
 
 ```bash

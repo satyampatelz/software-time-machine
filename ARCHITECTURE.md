@@ -435,6 +435,34 @@ seeds per second with zero behavioural drift:
   ~45 seeds/sec (buggy) and ~41 to ~61 (fixed), with verdicts, features,
   and trace hashes bit-identical over 200 seeds per mode — the trace
   hash is the regression oracle.
+- **Hot-path indexes, not scans.** A later profile (300 runs,
+  8.5M function calls) found the costs spread across gossip,
+  replication, the per-event coverage observer, seed derivation,
+  and the serializability search rather than in one place. The
+  fixes are all derived-state indexes maintained where the state
+  changes: gossip computes its checksum-valid WAL union once per
+  reachable peer set (nodes on the same side of a partition reach
+  the same peers, and repairing from the union cannot change it);
+  each node keeps a WAL seq index so duplicate replication is an
+  O(1) "no" plus a confirming scan only on a seq hit (a corrupted
+  copy has the same seq but is not equal, and must not count);
+  the coverage observer reads a maintained max apply count and
+  compares balance dicts in C instead of building snapshot tuples
+  and scanning counts per event; quorum catch-up returns the seq
+  gaps from its own union scan (applying valid entries cannot
+  change the union's seq set) instead of rescanning every WAL;
+  `derive_seed` is LRU-cached because buggy/fixed runs of a seed
+  and hunt/shrink replays re-derive identical streams; the
+  serializability search indexes accounts once and keeps balances
+  in a list, and skips its precedence-cycle graph when no response
+  precedes its invoke (invoke times then strictly increase along
+  every edge, so no cycle can exist). Calls per 300 runs fell to
+  3.6M; same-session bench medians went 42 -> 71 seeds/sec at
+  1 worker (61 -> 84 at 2, 68 -> 99 at 4), and an interleaved
+  old-vs-new sequential A/B measured 49 -> 79 runs/sec (~1.6x) on
+  the shared VM. Trace hashes, verdicts, features, and compare
+  numbers (buggy 455/500, fixed 0/500) are bit-identical -- the
+  trace hash is still the regression oracle.
 - **Parallel seed evaluation** (`parallel.py`). Seeds are independent
   worlds, so ranges are chunked across worker processes (fork) with
   **deterministic aggregation**: counts and first-failing-seed are

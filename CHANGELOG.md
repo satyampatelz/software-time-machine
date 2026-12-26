@@ -121,6 +121,32 @@ fixed mode at 0/500 in every entry unless stated otherwise.
   (exit 2). `test_report.py` adds 15 tests (suite now 125).
   Measured results unchanged: buggy 430/500, fixed 0/500.
 
+### Performance
+
+- **Profile-driven performance pass, zero behaviour change**
+  (`engine.py`, `cluster.py`, `history.py`): gossip computes its
+  checksum-valid WAL union once per reachable peer set instead of
+  once per node; duplicate replication is answered from a per-node
+  WAL seq index instead of a list scan with dataclass equality
+  (full-equality confirmation only on a seq hit, so a corrupted
+  copy still does not count as having the entry); WAL copies are
+  constructed manually instead of `dataclasses.replace`; the
+  per-event coverage observer is O(nodes) via a maintained max
+  apply count; quorum catch-up returns seq gaps from its own scan
+  instead of rescanning every WAL; `derive_seed` is LRU-cached
+  (buggy/fixed and hunt/shrink replays re-derive the same streams);
+  the serializability search uses indexed list balances and skips
+  its cycle graph when no response precedes its invoke; hot
+  dataclasses use `slots=True`. Profile function calls per 300
+  runs: 8.5M -> 3.6M. Same-session bench medians
+  (`bench --seeds 150 --workers 1,2,4`, median of 3): 1 worker
+  42 -> 71 seeds/sec, 2 workers 61 -> 84, 4 workers 68 -> 99;
+  interleaved old-vs-new sequential A/B median 49 -> 79 runs/sec
+  (~1.6x) on the shared VM, whose absolute numbers drift with load.
+  Bit-identical behaviour: trace hashes seeds 0/42 both modes
+  unchanged, compare 500 buggy 455/500 (history 430/500), fixed
+  0/500, full suite 196/196 pass.
+
 ### Fixed
 
 - **Fixed-mode seq-gap guard** (`cluster.py`): the serializability
