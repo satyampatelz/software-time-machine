@@ -791,8 +791,20 @@ class Cluster:
             # Quorum read: catch the quorum up first (same WAL exchange
             # as the payment path), then answer. Any two quorums
             # intersect, so a previously committed payment cannot be
-            # missing -- read-your-writes and monotonic reads hold.
+            # missing -- unless the intersecting copy is the corrupted
+            # one: checksum-filtered catch-up then leaves a seq gap
+            # in the union, and answering would show a balance that
+            # silently omits a committed payment. Reject safely
+            # instead; anti-entropy repairs the gap after the heal.
             self._quorum_catch_up(peers)
+            missing = self._quorum_missing_seqs(peers)
+            if missing:
+                self.features.add("read-rejected")
+                hist.status = "rejected"
+                hist.detail = (f"quorum state incomplete "
+                               f"(missing seq {missing})")
+                return (f"quorum state incomplete (missing seq "
+                        f"{missing}), read rejected safely")
             self.features.add("quorum-read")
             serving = peers[0]
             hist.detail = f"quorum read {len(peers)}/{self.node_count}"
@@ -821,7 +833,9 @@ class Cluster:
     def _quorum_catch_up(self, peers: list[Node]) -> None:
         """Peers exchange WALs so every peer has applied every entry
         any of them has. Any two quorums intersect, so no committed
-        entry can be missing from the union."""
+        entry can be missing from the union -- unless the only
+        intersecting copy failed its checksum (disk corruption) and
+        was filtered out; _quorum_missing_seqs detects that case."""
         # Only checksum-valid entries are exchanged: a corrupted disk
         # copy must never spread to peers through catch-up.
         union = {e.payment_id: e for peer in peers for e in peer.wal
@@ -830,6 +844,24 @@ class Cluster:
             for entry in sorted(union.values(), key=lambda e: e.seq):
                 if entry.payment_id not in peer.applied:
                     peer.apply(entry, idempotent=True)
+
+    def _quorum_missing_seqs(self, peers: list[Node]) -> list[int]:
+        """Seq gaps in the quorum's checksum-valid WAL union.
+
+        Fixed-mode seqs are assigned contiguously from 1 at commit,
+        so a union holding seq k but not some seq below k is missing
+        a committed entry -- its only copy in this quorum was
+        corrupted/quarantined, or it lives on the far side of a
+        partition. Deciding (balance check, balance read) from such
+        state would silently omit that payment, so callers reject
+        safely instead. An empty union has no gap to detect (and a
+        highest-seq entry lost to corruption on a single node stays
+        undetectable -- the documented nodes=1 limit)."""
+        seqs = {e.seq for peer in peers for e in peer.wal
+                if e.checksum_ok()}
+        if not seqs:
+            return []
+        return [s for s in range(1, max(seqs) + 1) if s not in seqs]
 
     def _build_faults(self) -> None:
         # Fault schedule has its own RNG stream: it depends only on the
@@ -1128,6 +1160,20 @@ class Cluster:
         # stale-read bug: it can miss the one entry that drained the
         # account while having applied many others.)
         self._quorum_catch_up(peers)
+        # Same seq-gap guard as the quorum read: if the union is
+        # missing a committed entry (its intersecting copy was
+        # corrupted), the balance check below would decide from
+        # state that silently omits that payment -- an overdraft
+        # waiting to happen. Reject safely; gossip/sync repairs.
+        missing = self._quorum_missing_seqs(peers)
+        if missing:
+            self.features.add("quorum-reject")
+            self.rejected += 1
+            self._answer(hist, "rejected",
+                         detail=f"quorum state incomplete "
+                                f"(missing seq {missing})")
+            return (f"quorum state incomplete (missing seq "
+                    f"{missing}), rejected safely")
         leader = peers[0]
         if leader.balances[sender] < amount:
             self.features.add("insufficient-reject")
