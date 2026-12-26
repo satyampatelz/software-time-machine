@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 report.json
+report.html
 build/
 dist/
 *.egg-info/

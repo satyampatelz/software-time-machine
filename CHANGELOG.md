@@ -7,6 +7,18 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ## [Unreleased]
 
+### Added
+
+- **Standalone HTML report** (`report.py`, `run --html PATH`,
+  `shrink --html PATH`): one self-contained file per run -- verdict
+  with seed/mode/nodes/payments/trace hash, problems grouped by
+  failure class, fault timeline in virtual ms, final balances per
+  node with divergence highlighted, client history table, coverage
+  features. Inline CSS, no JavaScript, no external assets;
+  byte-identical on re-render; unwritable path is a clean error
+  (exit 2). `test_report.py` adds 15 tests (suite now 125).
+  Measured results unchanged: buggy 430/500, fixed 0/500.
+
 ### Fixed
 
 - **Hardening pass** (`test_hardening.py`, 22 tests; suite now 90):

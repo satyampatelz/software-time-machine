@@ -45,7 +45,8 @@ can be **replayed exactly**, event by event.
   a full linearizability proof. Buggy reads hit a single possibly
   stale replica; fixed reads are quorum reads with WAL catch-up.
 - A **CLI** (`cli.py`) to search seeds, replay a failure, write a JSON
-  report with the full trace, and compare buggy vs fixed.
+  report with the full trace or a standalone HTML report of one run,
+  and compare buggy vs fixed.
 - **Parallel seed search** (`parallel.py`): seeds are independent
   worlds, so `compare`/`search` evaluate seed ranges across worker
   processes with deterministic aggregation -- identical counts and the
@@ -153,6 +154,29 @@ corruption still invalidates it, took sequential throughput from
 ~29 to ~45 seeds/sec (buggy) and ~41 to ~61 (fixed) with verdicts,
 features, and trace hashes bit-identical over 200 seeds per mode.
 
+## HTML report: debug one seed visually
+
+```bash
+python3 cli.py run    --mode buggy --seed 0 --html report.html
+python3 cli.py shrink --mode buggy --seed 2 --html report.html
+```
+
+`--html PATH` writes one self-contained file for a single run:
+verdict (PASS/FAIL) with seed/mode/nodes/payments/trace hash, the
+problems grouped by failure class, the fault timeline in virtual
+milliseconds (partition, crash/restart, pause, corruption, clock
+skew), final balances per node with diverged cells highlighted, the
+client history table (every payment/read, its outcome, and what the
+customer was told), and the coverage features hit. The shrink variant
+reports the shrunk run, so the smallest reproducing case is also the
+one you look at.
+
+The file has inline CSS only -- no JavaScript, no external assets,
+nothing fetched -- so it opens offline and prints cleanly. Rendering
+is deterministic: the same run produces byte-identical HTML, so two
+reports can be diffed. (`report.html` is gitignored; it is a generated
+artifact, not source.)
+
 ## SDK: run your own service inside the machine
 
 `sdk.py` lets you put your own Python service under the same fault
@@ -242,6 +266,8 @@ python3 cli.py hunt    --mode buggy --budget 200 --compare
 python3 cli.py breakdown --mode buggy --seeds 2000 --workers 4  # which rules break
 python3 cli.py run     --mode fixed --seed 42 --payments 60 --report report.json
 python3 cli.py run     --mode buggy --seed 0 --history   # what the customer saw
+python3 cli.py run     --mode buggy --seed 0 --html report.html  # visual report
+python3 cli.py shrink  --mode buggy --seed 2 --html report.html  # shrunk run, visual
 python3 demo.py                              # the original 1-node example
 python3 example_counter.py                   # SDK: buggy vs fixed counter
 python3 example_kv.py                        # SDK: buggy vs fixed KV store
@@ -262,8 +288,7 @@ self-payment) are rejected before they reach the ledger in both modes.
 2. `cluster.py` -- N-node ledger (default 3), majority quorum vs buggy
    mode, faults, WAL recovery.
 3. `cli.py` -- search / run / replay / compare / shrink / hunt / bench /
-   breakdown,
-   JSON reports.
+   breakdown, JSON reports, standalone HTML reports (`--html`).
 4. `parallel.py` -- multiprocessing seed evaluation, deterministic
    aggregation, benchmark.
 5. `shrink.py` -- delta-debugging workload minimization.
@@ -282,7 +307,7 @@ self-payment) are rejected before they reach the ledger in both modes.
 10. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
    `test_hunt.py`, `test_faults.py`, `test_history.py`,
    `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
-   `test_results.py`, `test_nodes.py` -- 110 tests,
+   `test_results.py`, `test_nodes.py`, `test_report.py` -- 125 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -306,6 +331,10 @@ self-payment) are rejected before they reach the ledger in both modes.
     honest reading of what fixed 0/2000 does and does not prove.
     `results.py` -- the breakdown aggregation behind it
     (`cli.py breakdown`).
+13. `report.py` -- standalone HTML report for one run (`run --html`,
+    `shrink --html`): classified problems, fault timeline, per-node
+    balances with divergence highlighted, client history, coverage.
+    Inline CSS, no JS, no external assets, byte-identical re-renders.
 
 ## Why this matters
 
@@ -337,3 +366,4 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
       Python 3.10/3.11/3.12
 - [x] Docs: ARCHITECTURE.md, CONTRIBUTING.md, CHANGELOG.md
 - [x] Hardening: edge cases + input validation (90 tests)
+- [x] Standalone HTML report for one seed (`run --html`, `shrink --html`)
