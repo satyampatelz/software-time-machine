@@ -89,6 +89,7 @@ def _header(cluster: Cluster, verdict: dict, note: str | None) -> str:
         ("Seed", verdict["seed"]),
         ("Mode", verdict["mode"]),
         ("Nodes", f"{verdict['nodes']} (quorum {verdict['quorum']})"),
+        ("Workload profile", verdict.get("profile", "uniform")),
         ("Payments", len(cluster.workload)),
         ("Committed / rejected",
          f"{verdict.get('committed', '-')} / {verdict.get('rejected', '-')}"),
@@ -116,6 +117,7 @@ def _header(cluster: Cluster, verdict: dict, note: str | None) -> str:
 <p class="meta">Replay this exact world:
 <span class="mono">python3 cli.py replay --mode {_e(verdict["mode"])}
 --seed {_e(verdict["seed"])} --nodes {_e(verdict["nodes"])}
+--profile {_e(verdict.get("profile", "uniform"))}
 --payments {len(cluster.workload)}</span>
 (the trace hash must match the one above).</p>"""
 

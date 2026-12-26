@@ -14,6 +14,13 @@ Examples:
   python3 cli.py compare --seeds 500 --nodes 5   (also 7; quorum=majority)
   python3 cli.py run    --mode buggy --seed 0 --html report.html
   python3 cli.py shrink --mode buggy --seed 2 --html report.html
+  python3 cli.py compare --seeds 500 --profile hot-account
+  python3 cli.py hunt   --mode buggy --budget 200 --profile whale --compare
+
+Workload profiles (--profile, default uniform): uniform, bursty
+(payments in tight bursts), hot-account (one draining account takes
+~80% of payments), chain (A->B->C->... dependent payments), whale
+(a few huge payments among small ones).
 """
 
 from __future__ import annotations
@@ -25,7 +32,7 @@ import sys
 
 from dataclasses import asdict
 
-from cluster import FEATURES, Cluster
+from cluster import FEATURES, PROFILES, Cluster
 from history import format_history
 from hunt import blind_search, hunt
 from parallel import bench, compare_modes, evaluate_seeds
@@ -66,7 +73,7 @@ def _write_html(path: str, cluster: Cluster, verdict: dict,
 
 def cmd_run(args: argparse.Namespace) -> int:
     cluster = Cluster(args.seed, args.mode, payments=args.payments,
-                      nodes=args.nodes)
+                      nodes=args.nodes, profile=args.profile)
     verdict = cluster.run()
     if args.trace:
         print("\n".join(cluster.engine.trace))
@@ -107,7 +114,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         searched = 0
         for seed in range(args.seeds):
             verdict = Cluster(seed, args.mode, payments=args.payments,
-                              nodes=args.nodes).run()
+                              nodes=args.nodes,
+                              profile=args.profile).run()
             searched += 1
             if verdict["history_problems"]:
                 history_failures += 1
@@ -122,14 +130,16 @@ def cmd_search(args: argparse.Namespace) -> int:
         # failures sequential search would find first.
         result = evaluate_seeds(range(args.seeds), args.mode,
                                 payments=args.payments,
-                                workers=args.workers, nodes=args.nodes)
+                                workers=args.workers, nodes=args.nodes,
+                                profile=args.profile)
         searched = result["total"]
         history_failures = result["history_failures"]
         total_failures = result["failures"]
         failures = [(seed, result["first_problems"][seed])
                     for seed in result["failure_seeds"][:args.show]]
     span = f"0..{searched - 1}" if searched else "none"
-    print(f"mode={args.mode} nodes={args.nodes} searched {searched} seeds "
+    print(f"mode={args.mode} nodes={args.nodes} profile={args.profile} "
+          f"searched {searched} seeds "
           f"({span}), failures shown: {len(failures)}"
           + (f" of {total_failures} total" if total_failures is not None
              else "")
@@ -137,7 +147,8 @@ def cmd_search(args: argparse.Namespace) -> int:
     for seed, problem in failures:
         print(f"  seed {seed}: {problem}")
         print(f"    replay: python3 cli.py replay --mode {args.mode} "
-              f"--seed {seed} --nodes {args.nodes}")
+              f"--seed {seed} --nodes {args.nodes} "
+              f"--profile {args.profile}")
     return 0
 
 
@@ -145,7 +156,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
     hashes = []
     for attempt in (1, 2):
         cluster = Cluster(args.seed, args.mode, payments=args.payments,
-                          nodes=args.nodes)
+                          nodes=args.nodes, profile=args.profile)
         verdict = cluster.run()
         hashes.append(verdict["trace_hash"])
         if attempt == 1:
@@ -158,8 +169,10 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 def cmd_compare(args: argparse.Namespace) -> int:
     results = compare_modes(args.seeds, payments=args.payments,
-                            workers=args.workers, nodes=args.nodes)
-    print(f"nodes={args.nodes} (quorum {args.nodes // 2 + 1})")
+                            workers=args.workers, nodes=args.nodes,
+                            profile=args.profile)
+    print(f"nodes={args.nodes} (quorum {args.nodes // 2 + 1}) "
+          f"profile={args.profile}")
     for mode in ("buggy", "fixed"):
         r = results[mode]
         print(f"{mode:>5}: {r['failures']}/{args.seeds} seeds broke a rule "
@@ -193,9 +206,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 def cmd_shrink(args: argparse.Namespace) -> int:
     result = shrink(args.seed, args.mode, payments=args.payments,
-                    nodes=args.nodes)
+                    nodes=args.nodes, profile=args.profile)
     verdict = result["verdict"]
-    print(f"mode={args.mode} seed={args.seed} nodes={args.nodes}")
+    print(f"mode={args.mode} seed={args.seed} nodes={args.nodes} "
+          f"profile={args.profile}")
     print(f"original workload: {result['original_size']} payments")
     if verdict["ok"]:
         print("no rule broken -- nothing to shrink")
@@ -219,7 +233,8 @@ def cmd_shrink(args: argparse.Namespace) -> int:
         # Re-run the (possibly shrunk) workload to get the cluster
         # state behind the verdict; determinism makes it identical.
         cluster = Cluster(args.seed, args.mode,
-                          workload=result["workload"], nodes=args.nodes)
+                          workload=result["workload"], nodes=args.nodes,
+                          profile=args.profile)
         html_verdict = cluster.run()
         if not _write_html(args.html, cluster, html_verdict, note=note):
             return 2
@@ -228,9 +243,11 @@ def cmd_shrink(args: argparse.Namespace) -> int:
 
 def cmd_hunt(args: argparse.Namespace) -> int:
     result = hunt(args.mode, args.budget, payments=args.payments,
-                  hunt_seed=args.hunt_seed, nodes=args.nodes)
+                  hunt_seed=args.hunt_seed, nodes=args.nodes,
+                  profile=args.profile)
     print(f"hunt mode={args.mode} budget={args.budget} "
-          f"hunt-seed={args.hunt_seed} nodes={args.nodes}")
+          f"hunt-seed={args.hunt_seed} nodes={args.nodes} "
+          f"profile={args.profile}")
     print(f"runs tried:      {result['seeds_tried']}")
     print(f"failures found:  {len(result['failures'])}")
     for failure in result["failures"][:args.show]:
@@ -243,7 +260,8 @@ def cmd_hunt(args: argparse.Namespace) -> int:
     print(f"corpus size:     {result['corpus_size']}")
     if args.compare:
         blind = blind_search(args.mode, args.budget,
-                             payments=args.payments, nodes=args.nodes)
+                             payments=args.payments, nodes=args.nodes,
+                             profile=args.profile)
         print(f"\nblind sequential, same budget {args.budget}:")
         print(f"failures found:  {len(blind['failures'])}")
         print(f"feature coverage: {len(blind['features'])}/{len(FEATURES)}")
@@ -256,7 +274,7 @@ def cmd_hunt(args: argparse.Namespace) -> int:
 def cmd_breakdown(args: argparse.Namespace) -> int:
     result = breakdown(args.seeds, mode=args.mode,
                        payments=args.payments, workers=args.workers,
-                       nodes=args.nodes)
+                       nodes=args.nodes, profile=args.profile)
     print(format_breakdown(result))
     return 0
 
@@ -273,6 +291,11 @@ def main() -> int:
                             "majority, floor(N/2)+1 -- even sizes are "
                             "allowed but waste a node, e.g. 4 nodes "
                             "still need a quorum of 3 like 5)")
+        p.add_argument("--profile", choices=list(PROFILES),
+                       default="uniform",
+                       help="workload shape (default uniform; bursty, "
+                            "hot-account, chain, whale stress other "
+                            "contention shapes)")
 
     p = sub.add_parser("run", help="run one seed")
     common(p)
@@ -329,6 +352,10 @@ def main() -> int:
     p.add_argument("--nodes", type=_positive_int, default=3,
                    help="cluster size (default 3; quorum=majority; "
                         "even sizes waste a node)")
+    p.add_argument("--profile", choices=list(PROFILES),
+                   default="uniform",
+                   help="workload shape (default uniform; bursty, "
+                        "hot-account, chain, whale)")
     p.set_defaults(fn=cmd_compare)
 
     p = sub.add_parser("bench",
