@@ -9,6 +9,20 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK example 3: replicated job queue** (`example_queue.py`,
+  `test_queue.py` adds 8 tests; suite now 150). 12 jobs, 3 worker
+  nodes, full fault model, 200 seeds: buggy (claim = pop from local
+  queue, ack in memory only) broke exactly-once in 199/200 seeds
+  (jobs lost in 87 seeds, duplicated in 198); fixed (quorum-stored
+  submit, majority lease with expiry reclaim, completion committed
+  by majority "done" record before the side effect counts, ack in
+  the disk snapshot, committed-only gossip) 0/200. Building the
+  fixed queue surfaced two real protocol bugs the machine caught:
+  stray minority done records gossiping into a false "finished"
+  (24/200 lost), then claim livelock from failed claims writing
+  self-leases (4/200 lost) -- both fixed with check phases and
+  rollback, documented in the example.
+
 - **Workload profiles** (`--profile` on run/replay/search/compare/
   shrink/hunt/breakdown; `Cluster(profile=...)`,
   `generate_workload(..., profile=...)`): `uniform` (default,

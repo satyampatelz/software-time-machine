@@ -246,7 +246,7 @@ Crash/restart restores a disk snapshot taken after every handler --
 deep copy of `__dict__` by default, or your own
 `snapshot()`/`restore(state)` to control what survives.
 
-Two runnable examples, buggy vs fixed, measured over 200 seeds each
+Three runnable examples, buggy vs fixed, measured over 200 seeds each
 under the full fault model:
 
 ```
@@ -257,6 +257,12 @@ fixed:   0/200 seeds broke the invariant   (idempotency keys + gossip)
 python3 example_kv.py
 buggy: 186/200 seeds had a stale read      (broadcast + local read)
 fixed:   0/200 seeds had a stale read      (quorum write + quorum read)
+
+python3 example_queue.py
+buggy: 199/200 seeds broke exactly-once    (claim = pop + in-memory ack;
+                                            lost in 87 seeds, duplicated in 198)
+fixed:   0/200 seeds broke exactly-once    (quorum lease + expiry reclaim
+                                            + idempotent completion record)
 ```
 
 Honest scope: this is single-process deterministic simulation of
@@ -299,6 +305,7 @@ python3 cli.py shrink  --mode buggy --seed 2 --html report.html  # shrunk run, v
 python3 demo.py                              # the original 1-node example
 python3 example_counter.py                   # SDK: buggy vs fixed counter
 python3 example_kv.py                        # SDK: buggy vs fixed KV store
+python3 example_queue.py                     # SDK: buggy vs fixed job queue
 python3 -m unittest discover -p 'test_*.py' -v
 ```
 
@@ -329,7 +336,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    replicas, fault-injected message delivery, ctx (virtual time,
    seeded RNG, send/query/timers), disk snapshot/restore on crash,
    invariants over replicas + client history, seed search + replay.
-   `example_counter.py` / `example_kv.py` -- buggy vs fixed services
+   `example_counter.py` / `example_kv.py` / `example_queue.py`
+   -- buggy vs fixed services
    with measured failure rates.
 9. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
    single-node example: Ram has 1000, two payments of 700, balance -400.
@@ -337,7 +345,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_hunt.py`, `test_faults.py`, `test_history.py`,
    `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
    `test_results.py`, `test_nodes.py`, `test_report.py`,
-   `test_profiles.py` -- 142 tests,
+   `test_profiles.py`, `test_queue.py` -- 150 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
