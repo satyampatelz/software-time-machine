@@ -5,6 +5,9 @@ Examples:
   python3 cli.py run    --mode fixed --seed 42 --payments 60
   python3 cli.py replay --mode buggy --seed 7
   python3 cli.py compare --seeds 500
+  python3 cli.py compare --seeds 2000 --workers 4
+  python3 cli.py search  --mode buggy --seeds 500 --workers 4
+  python3 cli.py bench   --seeds 100
   python3 cli.py shrink --mode buggy --seed 0 --payments 40
   python3 cli.py hunt   --mode buggy --budget 200 --compare
 """
@@ -13,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from dataclasses import asdict
@@ -20,6 +24,7 @@ from dataclasses import asdict
 from cluster import FEATURES, Cluster
 from history import format_history
 from hunt import blind_search, hunt
+from parallel import bench, compare_modes, evaluate_seeds
 from shrink import shrink
 
 
@@ -49,25 +54,42 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_search(args: argparse.Namespace) -> int:
-    failures = []
-    history_failures = 0
-    searched = 0
-    for seed in range(args.seeds):
-        verdict = Cluster(seed, args.mode, payments=args.payments).run()
-        searched += 1
-        if verdict["history_problems"]:
-            history_failures += 1
-        if not verdict["ok"]:
-            failures.append(verdict)
-            if len(failures) >= args.show:
-                break
+    if args.workers == 1:
+        # Sequential search stops as soon as enough failures are found.
+        failures = []
+        history_failures = 0
+        searched = 0
+        for seed in range(args.seeds):
+            verdict = Cluster(seed, args.mode, payments=args.payments).run()
+            searched += 1
+            if verdict["history_problems"]:
+                history_failures += 1
+            if not verdict["ok"]:
+                failures.append((seed, verdict["problems"][0]))
+                if len(failures) >= args.show:
+                    break
+        total_failures = None
+    else:
+        # Parallel search evaluates the whole range (that is what makes
+        # it fast), then shows the lowest failing seeds -- the same
+        # failures sequential search would find first.
+        result = evaluate_seeds(range(args.seeds), args.mode,
+                                payments=args.payments,
+                                workers=args.workers)
+        searched = result["total"]
+        history_failures = result["history_failures"]
+        total_failures = result["failures"]
+        failures = [(seed, result["first_problems"][seed])
+                    for seed in result["failure_seeds"][:args.show]]
     print(f"mode={args.mode} searched {searched} seeds "
-          f"(0..{searched - 1}), failures shown: {len(failures)} "
-          f"(history violations in {history_failures} of them)")
-    for verdict in failures:
-        print(f"  seed {verdict['seed']}: {verdict['problems'][0]}")
+          f"(0..{searched - 1}), failures shown: {len(failures)}"
+          + (f" of {total_failures} total" if total_failures is not None
+             else "")
+          + f" (history violations in {history_failures} of them)")
+    for seed, problem in failures:
+        print(f"  seed {seed}: {problem}")
         print(f"    replay: python3 cli.py replay --mode {args.mode} "
-              f"--seed {verdict['seed']}")
+              f"--seed {seed}")
     return 0
 
 
@@ -86,21 +108,36 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
+    results = compare_modes(args.seeds, payments=args.payments,
+                            workers=args.workers)
     for mode in ("buggy", "fixed"):
-        bad = 0
-        history_bad = 0
-        first = None
-        for seed in range(args.seeds):
-            verdict = Cluster(seed, mode, payments=args.payments).run()
-            if verdict["history_problems"]:
-                history_bad += 1
-            if not verdict["ok"]:
-                bad += 1
-                if first is None:
-                    first = verdict["seed"]
-        print(f"{mode:>5}: {bad}/{args.seeds} seeds broke a rule "
-              f"(history violations: {history_bad}/{args.seeds})"
-              + (f" (first: seed {first})" if first is not None else ""))
+        r = results[mode]
+        print(f"{mode:>5}: {r['failures']}/{args.seeds} seeds broke a rule "
+              f"(history violations: {r['history_failures']}/{args.seeds})"
+              + (f" (first: seed {r['first_failing_seed']})"
+                 if r["first_failing_seed"] is not None else ""))
+    return 0
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    worker_counts = None
+    if args.workers:
+        worker_counts = [int(w) for w in args.workers.split(",") if w]
+    rows = bench(seeds=args.seeds, payments=args.payments,
+                 worker_counts=worker_counts)
+    print(f"bench: {args.seeds} seeds/mode x 2 modes, "
+          f"{args.payments} payments/run, "
+          f"{os.cpu_count()} CPUs on this machine "
+          f"(pool startup included in parallel timings)")
+    print(f"{'workers':>7} {'runs':>6} {'seconds':>8} "
+          f"{'seeds/sec':>10} {'events/sec':>11} {'speedup':>8}  failures")
+    for row in rows:
+        failures = ", ".join(f"{mode} {count}"
+                              for mode, count in row["failures"].items())
+        print(f"{row['workers']:>7} {row['runs']:>6} "
+              f"{row['seconds']:>8.2f} {row['seeds_per_sec']:>10.1f} "
+              f"{row['events_per_sec']:>11.0f} {row['speedup']:>7.2f}x  "
+              f"{failures}")
     return 0
 
 
@@ -172,6 +209,9 @@ def main() -> int:
     common(p)
     p.add_argument("--seeds", type=int, default=200)
     p.add_argument("--show", type=int, default=5)
+    p.add_argument("--workers", type=int, default=None,
+                   help="parallel workers (default: CPU count; "
+                        "1 = sequential with early stop)")
     p.set_defaults(fn=cmd_search)
 
     p = sub.add_parser("replay", help="replay one seed twice, prove identical")
@@ -197,9 +237,25 @@ def main() -> int:
     p = sub.add_parser("compare", help="buggy vs fixed over many seeds")
     p.add_argument("--seeds", type=int, default=500)
     p.add_argument("--payments", type=int, default=40)
+    p.add_argument("--workers", type=int, default=None,
+                   help="parallel workers (default: CPU count; "
+                        "results identical for any worker count)")
     p.set_defaults(fn=cmd_compare)
 
+    p = sub.add_parser("bench",
+                       help="seeds/sec sequential vs parallel")
+    p.add_argument("--seeds", type=int, default=100,
+                   help="seeds per mode (both modes are run)")
+    p.add_argument("--payments", type=int, default=40)
+    p.add_argument("--workers", default=None,
+                   help="comma list, e.g. 1,2,4 "
+                        "(default: 1,2,4,... up to CPU count)")
+    p.set_defaults(fn=cmd_bench)
+
     args = parser.parse_args()
+    workers = getattr(args, "workers", None)
+    if isinstance(workers, int) and workers < 1:
+        parser.error("--workers must be at least 1")
     return args.fn(args)
 
 
