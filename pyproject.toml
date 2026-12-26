@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "software-time-machine"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic simulation testing for payment systems: find rare ordering bugs by seed and replay them exactly."
 readme = "README.md"
 requires-python = ">=3.10"

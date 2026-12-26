@@ -42,6 +42,8 @@ from report import write_report
 from results import breakdown, format_breakdown
 from shrink import shrink
 
+__version__ = "0.2.0"
+
 
 def _non_negative_int(text: str) -> int:
     """argparse type: counts (seeds/payments/budget/show) may be 0
@@ -293,6 +295,8 @@ def cmd_breakdown(args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Software Time Machine")
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def common(p: argparse.ArgumentParser) -> None:
