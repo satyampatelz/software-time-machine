@@ -21,7 +21,8 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass, replace
 
-from cluster import ACCOUNTS, Cluster, Payment, fault_schedule, generate_workload
+from cluster import (ACCOUNTS, Cluster, Payment, fault_schedule,
+                     generate_workload, validate_profile)
 from engine import derive_seed
 
 
@@ -30,10 +31,17 @@ class Genome:
     seed: int
     workload: tuple[Payment, ...]
     origin: str = "seed"
+    # Which workload profile the seed workload was generated under.
+    # The profile is a hunt-level choice (``hunt --profile whale``
+    # hunts whale-shaped workloads), not a mutation dimension:
+    # mutations reshape payments within the chosen profile, so a
+    # hunt's failures are all attributable to that shape. Comparing
+    # profiles means running one hunt per profile.
+    profile: str = "uniform"
 
     def describe(self) -> dict:
         return {"seed": self.seed, "payments": len(self.workload),
-                "origin": self.origin}
+                "origin": self.origin, "profile": self.profile}
 
 
 @dataclass
@@ -46,24 +54,27 @@ class CorpusEntry:
 
 def evaluate(genome: Genome, mode: str, nodes: int = 3) -> dict:
     return Cluster(genome.seed, mode, workload=list(genome.workload),
-                   nodes=nodes).run()
+                   nodes=nodes, profile=genome.profile).run()
 
 
 def blind_search(mode: str, budget: int, payments: int = 40,
-                 nodes: int = 3) -> dict:
+                 nodes: int = 3, profile: str = "uniform") -> dict:
+    """Baseline: sequential seeds, standard workload, no guidance."""
     if budget < 0:
         raise ValueError(f"budget must be >= 0, got {budget}")
-    """Baseline: sequential seeds, standard workload, no guidance."""
+    validate_profile(profile)
     coverage: set[str] = set()
     failures = []
     history = []
     for seed in range(budget):
-        verdict = Cluster(seed, mode, payments=payments, nodes=nodes).run()
+        verdict = Cluster(seed, mode, payments=payments, nodes=nodes,
+                          profile=profile).run()
         coverage.update(verdict["features"])
         history.append(len(coverage))
         if not verdict["ok"]:
             failures.append({"seed": seed, "problem": verdict["problems"][0]})
     return {"mode": mode, "budget": budget, "nodes": nodes,
+            "profile": profile,
             "seeds_tried": budget,
             "failures": failures, "features": sorted(coverage),
             "coverage_history": history, "corpus_size": 0}
@@ -87,7 +98,7 @@ def _retime_into_partition(rng, genome, corpus, nodes: int = 3):
                              if n not in sched["partition_nodes"]]
                             or [sched["cut_node"]]),
         )
-    return Genome(genome.seed, tuple(work), "retime-into-partition")
+    return Genome(genome.seed, tuple(work), "retime-into-partition", genome.profile)
 
 
 def _retime_into_crash(rng, genome, corpus, nodes: int = 3):
@@ -100,7 +111,7 @@ def _retime_into_crash(rng, genome, corpus, nodes: int = 3):
             at_ms=rng.randint(sched["crash_at"], sched["restart_at"]),
             node_id=sched["crash_node"],
         )
-    return Genome(genome.seed, tuple(work), "retime-into-crash")
+    return Genome(genome.seed, tuple(work), "retime-into-crash", genome.profile)
 
 
 def _duplicate_payment(rng, genome, corpus, nodes: int = 3):
@@ -110,7 +121,7 @@ def _duplicate_payment(rng, genome, corpus, nodes: int = 3):
         p = rng.choice(work)
         work.append(replace(p, at_ms=p.at_ms + rng.randint(1, 30),
                             node_id=rng.randrange(nodes)))
-    return Genome(genome.seed, tuple(work), "duplicate-payment")
+    return Genome(genome.seed, tuple(work), "duplicate-payment", genome.profile)
 
 
 def _same_sender_burst(rng, genome, corpus, nodes: int = 3):
@@ -125,7 +136,7 @@ def _same_sender_burst(rng, genome, corpus, nodes: int = 3):
         work[i] = replace(work[i], sender=sender, receiver=receiver,
                           amount=rng.choice([700, 1500, 2500]),
                           node_id=k % nodes, at_ms=at + rng.randint(0, 20))
-    return Genome(genome.seed, tuple(work), "same-sender-burst")
+    return Genome(genome.seed, tuple(work), "same-sender-burst", genome.profile)
 
 
 def _raise_amounts(rng, genome, corpus, nodes: int = 3):
@@ -133,7 +144,7 @@ def _raise_amounts(rng, genome, corpus, nodes: int = 3):
     for _ in range(rng.randint(2, 6)):
         i = rng.randrange(len(work))
         work[i] = replace(work[i], amount=rng.choice([700, 1500, 3000]))
-    return Genome(genome.seed, tuple(work), "raise-amounts")
+    return Genome(genome.seed, tuple(work), "raise-amounts", genome.profile)
 
 
 def _empty_wal_restart(rng, genome, corpus, nodes: int = 3):
@@ -142,13 +153,13 @@ def _empty_wal_restart(rng, genome, corpus, nodes: int = 3):
     sched = fault_schedule(genome.seed, nodes)
     work = [replace(p, at_ms=sched["restart_at"] + 10 + (p.at_ms % 200))
             for p in genome.workload]
-    return Genome(genome.seed, tuple(work), "empty-wal-restart")
+    return Genome(genome.seed, tuple(work), "empty-wal-restart", genome.profile)
 
 
 def _new_fault_seed(rng, genome, corpus, nodes: int = 3):
     """Same workload, new fault timeline."""
     return Genome(rng.randrange(1_000_000), genome.workload,
-                  "new-fault-seed")
+                  "new-fault-seed", genome.profile)
 
 
 def _splice(rng, genome, corpus, nodes: int = 3):
@@ -156,7 +167,7 @@ def _splice(rng, genome, corpus, nodes: int = 3):
     other = rng.choice(corpus).genome
     cut = len(genome.workload) // 2
     work = genome.workload[:cut] + other.workload[cut:]
-    return Genome(genome.seed, tuple(work), "splice")
+    return Genome(genome.seed, tuple(work), "splice", genome.profile)
 
 
 def _add_partition_payment(rng, genome, corpus, nodes: int = 3):
@@ -170,7 +181,7 @@ def _add_partition_payment(rng, genome, corpus, nodes: int = 3):
         at_ms=rng.randint(sched["partition_start"], sched["partition_heal"]),
     )
     return Genome(genome.seed, genome.workload + (extra,),
-                  "add-partition-payment")
+                  "add-partition-payment", genome.profile)
 
 
 OPERATORS = [
@@ -181,7 +192,8 @@ OPERATORS = [
 
 
 def hunt(mode: str, budget: int, payments: int = 40,
-         hunt_seed: int = 0, nodes: int = 3) -> dict:
+         hunt_seed: int = 0, nodes: int = 3,
+         profile: str = "uniform") -> dict:
     """Coverage-guided search. Deterministic given ``hunt_seed``.
 
     Budget is counted in cluster runs, exactly like blind_search, so
@@ -189,6 +201,7 @@ def hunt(mode: str, budget: int, payments: int = 40,
     """
     if budget < 0:
         raise ValueError(f"budget must be >= 0, got {budget}")
+    validate_profile(profile)
     rng = random.Random(derive_seed(hunt_seed, "hunt"))
     coverage: set[str] = set()
     problem_kinds: set[str] = set()
@@ -225,14 +238,18 @@ def hunt(mode: str, budget: int, payments: int = 40,
     initial = min(budget, max(10, budget // 8))
     for _ in range(initial):
         seed = rng.randrange(1_000_000)
-        run_genome(Genome(seed, tuple(generate_workload(seed, payments, nodes=nodes))))
+        run_genome(Genome(seed, tuple(generate_workload(
+            seed, payments, nodes=nodes, profile=profile)),
+            profile=profile))
 
     # Phase 2: mutate corpus entries, favouring ones that found new
     # coverage or failures.
     while tried < budget:
         if not corpus:  # cannot happen (first run always adds), be safe
             seed = rng.randrange(1_000_000)
-            run_genome(Genome(seed, tuple(generate_workload(seed, payments, nodes=nodes))))
+            run_genome(Genome(seed, tuple(generate_workload(
+                seed, payments, nodes=nodes, profile=profile)),
+                profile=profile))
             continue
         weights = [1 + 3 * e.new_features + (2 if e.failed else 0)
                    for e in corpus]
@@ -243,12 +260,12 @@ def hunt(mode: str, budget: int, payments: int = 40,
         # Keep workloads bounded so a run stays comparable in cost.
         if len(child.workload) > payments + 15:
             child = Genome(child.seed, child.workload[:payments + 15],
-                           child.origin)
+                           child.origin, child.profile)
         run_genome(child)
 
     return {
         "mode": mode, "budget": budget, "hunt_seed": hunt_seed,
-        "nodes": nodes,
+        "nodes": nodes, "profile": profile,
         "seeds_tried": tried,
         "failures": failures,
         "features": sorted(coverage),

@@ -13,7 +13,8 @@ subset does not change the fate of the payments that remain.
 
 from __future__ import annotations
 
-from cluster import Cluster, Payment, generate_workload
+from cluster import (Cluster, Payment, generate_workload,
+                     validate_profile)
 
 
 def _breaks(seed: int, mode: str, workload: list[Payment],
@@ -23,19 +24,27 @@ def _breaks(seed: int, mode: str, workload: list[Payment],
 
 def shrink(seed: int, mode: str, payments: int = 40,
            workload: list[Payment] | None = None,
-           nodes: int = 3) -> dict:
+           nodes: int = 3, profile: str = "uniform") -> dict:
     """Minimize a failing workload. Returns a report dict.
 
     If the original run breaks no rule there is nothing to shrink: the
-    workload is returned unchanged with ``shrunk=False``.
+    workload is returned unchanged with ``shrunk=False``. ``profile``
+    selects which workload shape the seed generates (an explicit
+    ``workload`` is replayed as-is; the profile is then just its
+    label). Shrinking stays sound under every profile: the workload
+    is data, and each remaining payment's fault decisions come from
+    its own seeded RNG.
     """
+    validate_profile(profile)
     original = (list(workload) if workload is not None
-                else generate_workload(seed, payments, nodes=nodes))
+                else generate_workload(seed, payments, nodes=nodes,
+                                       profile=profile))
     verdict = _breaks(seed, mode, original, nodes)
     result = {
         "mode": mode,
         "seed": seed,
         "nodes": nodes,
+        "profile": profile,
         "original_size": len(original),
         "shrunk_size": len(original),
         "workload": original,
