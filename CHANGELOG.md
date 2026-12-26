@@ -5,6 +5,22 @@ VM with the commands in the README; failure counts are seeds (of 500,
 40 payments each) in which buggy mode broke at least one rule, with
 fixed mode at 0/500 in every entry unless stated otherwise.
 
+## [Unreleased]
+
+### Fixed
+
+- **Hardening pass** (`test_hardening.py`, 22 tests; suite now 90):
+  invalid payments (zero/negative amount, unknown account,
+  self-payment) are rejected cleanly in both modes -- previously a
+  negative amount ran the transfer backwards and created money for
+  the sender, and an unknown account crashed the run. CLI counts
+  (`--seeds`/`--payments`/`--budget`/`--show`/`--workers`, including
+  the bench comma list) validate with a clean usage error (exit 2)
+  instead of silently doing nothing or tracebacking; `--seed` still
+  accepts any integer. SDK `snapshot()`/`restore()` raising is
+  recorded as a run problem instead of crashing the machine.
+  Measured results unchanged: buggy 430/500, fixed 0/500.
+
 ## [0.1.0] - 2026-12-27
 
 First packaged release: `pip install .`, `time-machine` console script,

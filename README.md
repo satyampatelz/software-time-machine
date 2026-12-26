@@ -233,10 +233,16 @@ python3 cli.py run     --mode buggy --seed 0 --history   # what the customer saw
 python3 demo.py                              # the original 1-node example
 python3 example_counter.py                   # SDK: buggy vs fixed counter
 python3 example_kv.py                        # SDK: buggy vs fixed KV store
-python3 -m unittest test_time_machine test_cluster test_shrink test_hunt test_faults test_history test_parallel test_sdk -v
+python3 -m unittest test_time_machine test_cluster test_shrink test_hunt test_faults test_history test_parallel test_sdk test_hardening -v
 ```
 
 No dependencies. Python 3.10+.
+
+Malformed input is rejected cleanly, never a crash and never a silent
+no-op: negative counts (`--seeds`, `--payments`, `--budget`,
+`--workers`) are usage errors (exit 2), while `--seed` accepts any
+integer. Invalid payments (non-positive amount, unknown account,
+self-payment) are rejected before they reach the ledger in both modes.
 
 ## Files
 
@@ -261,7 +267,7 @@ No dependencies. Python 3.10+.
    single-node example: Ram has 1000, two payments of 700, balance -400.
 10. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
    `test_hunt.py`, `test_faults.py`, `test_history.py`,
-   `test_parallel.py`, `test_sdk.py` -- 68 tests,
+   `test_parallel.py`, `test_sdk.py`, `test_hardening.py` -- 90 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -309,3 +315,4 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
 - [x] Packaging (`pip install .`, `time-machine` command) + CI on
       Python 3.10/3.11/3.12
 - [x] Docs: ARCHITECTURE.md, CONTRIBUTING.md, CHANGELOG.md
+- [x] Hardening: edge cases + input validation (90 tests)
