@@ -1,0 +1,94 @@
+"""Trace shrinker: delta-debugging minimization of a failing workload.
+
+A failing run usually contains dozens of payments, but only a handful
+actually cause the broken rule. The shrinker repeatedly tries removing
+chunks of payments, then single payments, keeping a removal only while
+the run still breaks a rule. The result is a 1-minimal workload:
+removing any one remaining payment makes the failure disappear.
+
+This works because determinism is compositional (see engine.py): each
+payment's fault decisions come from its own seeded RNG, so replaying a
+subset does not change the fate of the payments that remain.
+"""
+
+from __future__ import annotations
+
+from cluster import Cluster, Payment, generate_workload
+
+
+def _breaks(seed: int, mode: str, workload: list[Payment]) -> dict:
+    return Cluster(seed, mode, workload=workload).run()
+
+
+def shrink(seed: int, mode: str, payments: int = 40,
+           workload: list[Payment] | None = None) -> dict:
+    """Minimize a failing workload. Returns a report dict.
+
+    If the original run breaks no rule there is nothing to shrink: the
+    workload is returned unchanged with ``shrunk=False``.
+    """
+    original = (list(workload) if workload is not None
+                else generate_workload(seed, payments))
+    verdict = _breaks(seed, mode, original)
+    result = {
+        "mode": mode,
+        "seed": seed,
+        "original_size": len(original),
+        "shrunk_size": len(original),
+        "workload": original,
+        "verdict": verdict,
+        "shrunk": False,
+        "runs": 1,
+    }
+    if verdict["ok"]:
+        return result
+
+    current = list(original)
+    runs = 1
+
+    def still_breaks(candidate: list[Payment]) -> bool:
+        nonlocal runs
+        runs += 1
+        return not _breaks(seed, mode, candidate)["ok"]
+
+    # Delta debugging: try removing chunks, doubling granularity when
+    # no chunk removal works, until chunks are single payments.
+    granularity = 2
+    while len(current) >= 2:
+        chunk = max(1, len(current) // granularity)
+        removed = False
+        i = 0
+        while i < len(current):
+            candidate = current[:i] + current[i + chunk:]
+            if candidate and still_breaks(candidate):
+                current = candidate
+                removed = True
+                # Do not advance i: new payments shifted into this slot.
+            else:
+                i += chunk
+        if removed:
+            granularity = max(2, granularity - 1)
+        elif chunk == 1:
+            break
+        else:
+            granularity = min(len(current), granularity * 2)
+
+    # Final greedy pass guarantees 1-minimality even if the chunk phase
+    # stopped early.
+    i = 0
+    while i < len(current):
+        candidate = current[:i] + current[i + 1:]
+        if candidate and still_breaks(candidate):
+            current = candidate
+        else:
+            i += 1
+
+    final_verdict = _breaks(seed, mode, current)
+    result.update({
+        "shrunk_size": len(current),
+        "workload": current,
+        "verdict": final_verdict,
+        "shrunk": len(current) < len(original),
+        "runs": runs + 1,
+    })
+    return result
