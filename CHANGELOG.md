@@ -9,6 +9,34 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK coverage + hunt for user services** (`ctx.feature(name)`
+  marks, `sdk.AUTO_FEATURES`, `sdk.hunt(...)` / `sdk.blind_hunt(...)`;
+  `test_sdk_hunt.py` adds 14 tests, suite now 196): automatic
+  features for faults fired, drops/duplicates, query unavailability
+  and its reason, crash/restart, disk snapshot/restore, handler
+  errors, and activity during a partition, plus service-marked
+  features (`duplicate-ignored`, `gossip-repair`, `read-repair`,
+  `lease-expiry-seen`, ... in the examples). Feature marks never
+  change the run (same trace hash, tested). The hunt mutates
+  (seed, faults, ops) genomes from a coverage corpus -- fault
+  probabilities/delays/toggles, ops retimed into fault windows,
+  duplicated ops, pinned nodes, bursts, splice; cluster resizing is
+  opt-in via `node_choices` -- deterministic given `hunt_seed`,
+  first failure replays exactly, budget accounting identical to the
+  blind baseline. Measured budget 200, hunt seed 0: counter buggy
+  blind 200/200 failures 21 features vs hunt 200/200 21; kv buggy
+  186/200 21 vs hunt 188/200 21; queue buggy 199/200 22 vs hunt
+  198/200 22; all three fixed services 0/200 under both (features
+  23/21/27). Coverage saturates early on the examples, so the hunt
+  does not beat blind on coverage here -- stated plainly in the
+  README; its value is fixed services surviving mutated faults and
+  workloads. The hunt caught a KV example bug: the invariant assumed
+  workload order was write order, manufacturing 37/200 stale reads
+  in the fixed store under duplicated/retimed puts; invariant now
+  checks explainability by an acknowledged put, versions are
+  arrival-stamped, blind numbers unchanged (buggy 186/200, fixed
+  0/200, counter 200/200 vs 0/200, queue 199/200 vs 0/200).
+
 - **Serializability checker** (history property 6 in `history.py`;
   `test_serializability.py` adds 15 tests, suite now 182): a single
   total order of acked-committed payments + successful reads must

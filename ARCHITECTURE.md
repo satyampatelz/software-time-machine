@@ -370,6 +370,40 @@ payments in it.
   are checked against the history; state properties against replicas.
 - **`search(...)`** runs seeds until the first failure and returns it
   with a `replay()` that must reproduce the identical trace hash.
+- **Coverage features** come from two sources: automatic features the
+  machine records itself (`sdk.AUTO_FEATURES` -- faults fired,
+  dropped/duplicated messages, query unavailability *and its reason*
+  (peer down/paused/partitioned), crash/restart, disk
+  snapshot/restore, handler errors, activity while a partition is
+  active), and service marks via `ctx.feature(name)` for the rare
+  paths only the service knows about (`"lease-reclaimed"`,
+  `"duplicate-ignored"`, `"read-repair"` in the examples). Marking a
+  feature never changes the run -- same seed, same trace hash, proven
+  by test. There is no fixed denominator: coverage is distinct
+  situations seen, not a percentage.
+- **`hunt(...)` / `blind_hunt(...)`** bring the cluster hunt to
+  services. A genome is (seed, nodes, faults, ops); the corpus keeps
+  genomes that discovered new features, found a new kind of failure,
+  or (sampled) failed, plus a small sampled admission so the corpus
+  does not collapse to one parent when coverage saturates early.
+  Operators: new fault seed, fault probability scaling, delay range,
+  fault toggles, ops retimed into the fault windows, duplicated ops
+  (client retries with a fresh op id), ops pinned to one node,
+  bursts, workload splice. Cluster resizing is opt-in
+  (`node_choices`) because services commonly hardcode cluster size
+  (majority, peer loops) and resizing those manufactures failures.
+  Budget is counted in runs, identical accounting to blind, and the
+  first failure replays exactly. Measured on the examples (budget
+  200): coverage identical hunt vs blind on all six variants --
+  automatic features saturate in the first seeds and buggy failure
+  rates are near the ceiling (counter 200/200 both, kv buggy hunt
+  188 vs blind 186, queue buggy hunt 198 vs blind 199). The hunt's
+  value here is assurance over a wider input space: all three fixed
+  services survived 200 mutated runs with 0 failures. It also caught
+  a real example bug -- the KV invariant assumed workload order was
+  write order, manufacturing 37/200 stale reads under duplicated /
+  retimed puts; the invariant now checks explainability by an
+  acknowledged put and versions are arrival-stamped.
 
 ### The `ctx.query` abstraction and its limits
 
