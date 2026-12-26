@@ -35,6 +35,15 @@ checked in the verdict: read-your-writes, monotonic reads, no phantom
 commits, ack honesty, read consistency. Buggy reads answer from a
 single possibly stale replica; fixed reads are quorum reads with WAL
 catch-up, so a committed payment can never be missing from the answer.
+
+The workload shape is configurable (``profile=``): ``uniform`` (the
+default; every existing seed's run is bit-identical to before
+profiles existed), ``bursty`` (payments arrive in tight bursts),
+``hot-account`` (most payments touch one draining hot account),
+``chain`` (A->B->C->... dependent payments), and ``whale`` (a few
+huge payments near/over the balance among small ones). Each profile
+stresses a different contention shape; the fault model, the reads,
+and the invariants are the same for all of them.
 """
 
 from __future__ import annotations
@@ -186,27 +195,125 @@ class Payment:
         return self.at_ms + PAYMENT_TTL_MS
 
 
+# Workload shapes. ``uniform`` is the original profile and the
+# default everywhere; the others each aim at one contention shape a
+# uniform workload rarely produces (see generate_workload).
+PROFILES = ("uniform", "bursty", "hot-account", "chain", "whale")
+
+
+def validate_profile(profile: str) -> str:
+    """Return ``profile`` if known, else raise ValueError listing the
+    choices (same clean-error style as mode/nodes validation)."""
+    if profile not in PROFILES:
+        raise ValueError(
+            f"profile must be one of {', '.join(PROFILES)}, "
+            f"got {profile!r}")
+    return profile
+
+
 def generate_workload(seed: int, payments: int,
-                      nodes: int = 3) -> list[Payment]:
-    """The workload for a seed, from its own RNG stream.
+                      nodes: int = 3,
+                      profile: str = "uniform") -> list[Payment]:
+    """The workload for a seed under one profile.
 
     Generated once and then treated as data: removing payments from the
     list (shrinking) never regenerates or alters the remaining ones.
+
+    ``uniform`` draws from the original single "workload" stream, so
+    every existing seed produces the identical workload (and trace
+    hash) as before profiles existed. The other profiles draw each
+    payment from its own labelled stream
+    (``workload:<profile>:pay-<i>``), so payment i is the same
+    whatever the total count is -- compositional determinism at
+    generation time too, not just at run time.
+
+    Profiles (all keep the standard 0..400ms arrival window at the
+    default 40 payments, so the fault windows overlap them the same
+    way; client reads stay uniform for every profile -- the profile
+    shapes payments only):
+
+    * ``bursty`` -- bursts of 8 payments land within ~5ms of each
+      other (flash-sale / salary-day contention): many approvals race
+      on the same stale balances at the same virtual instant.
+    * ``hot-account`` -- ~80% of payments touch one seed-chosen hot
+      account, and it drains: hot sends are large (700..2000), hot
+      receives small (100..300). One balance is the contention point
+      and negative balances become reachable in buggy mode, which the
+      uniform profile essentially never produces.
+    * ``chain`` -- A->B, B->C, C->D, ... one link every 10ms, amounts
+      3000..5000 against a 10000 starting balance: each payment
+      depends on the previous link having landed, so ordering and
+      replication lag decide who can pay. Long chains run past the
+      standard window (10ms per link); the final sync waits for them.
+    * ``whale`` -- ~15% of payments are huge (6000..12000, near or
+      over the whole starting balance) among small ones (100..300):
+      overdraft pressure, where one stale approval is catastrophic.
     """
     if payments < 0:
         raise ValueError("payments must be >= 0")
     quorum_size(nodes)  # validates nodes >= 1
-    rng = Engine(seed).rng_for("workload")
+    validate_profile(profile)
+    engine = Engine(seed)
+    if profile == "uniform":
+        rng = engine.rng_for("workload")
+        workload = []
+        for i in range(payments):
+            sender, receiver = rng.sample(ACCOUNTS, 2)
+            workload.append(Payment(
+                payment_id=f"pay-{i}",
+                sender=sender,
+                receiver=receiver,
+                amount=rng.choice([100, 200, 300, 400, 500, 700]),
+                node_id=rng.randrange(nodes),
+                at_ms=rng.randint(0, 400),
+            ))
+        return workload
+
+    # The hot account is a property of the seed, not of any one
+    # payment, so it gets its own stream.
+    hot = engine.rng_for("workload:hot-account:hot").choice(ACCOUNTS)
     workload = []
     for i in range(payments):
-        sender, receiver = rng.sample(ACCOUNTS, 2)
+        rng = engine.rng_for(f"workload:{profile}:pay-{i}")
+        if profile == "bursty":
+            sender, receiver = rng.sample(ACCOUNTS, 2)
+            amount = rng.choice([100, 200, 300, 400, 500, 700])
+            # Burst centre is shared by the burst's 8 payments; the
+            # per-payment jitter keeps them within ~5ms of it.
+            centre = engine.rng_for(
+                f"workload:bursty:burst-{i // 8}").randint(0, 380)
+            at_ms = centre + rng.randint(0, 5)
+        elif profile == "hot-account":
+            if rng.random() < 0.8:
+                other = rng.choice([a for a in ACCOUNTS if a != hot])
+                if rng.random() < 0.5:
+                    sender, receiver = hot, other
+                    amount = rng.choice([700, 1000, 1500, 2000])
+                else:
+                    sender, receiver = other, hot
+                    amount = rng.choice([100, 200, 300])
+            else:
+                sender, receiver = rng.sample(ACCOUNTS, 2)
+                amount = rng.choice([100, 200, 300, 400, 500, 700])
+            at_ms = rng.randint(0, 400)
+        elif profile == "chain":
+            sender = ACCOUNTS[i % len(ACCOUNTS)]
+            receiver = ACCOUNTS[(i + 1) % len(ACCOUNTS)]
+            amount = rng.choice([3000, 4000, 5000])
+            at_ms = i * 10 + rng.randint(0, 5)
+        else:  # whale
+            sender, receiver = rng.sample(ACCOUNTS, 2)
+            amount = (rng.choice([6000, 8000, 10000, 12000])
+                      if rng.random() < 0.15
+                      else rng.choice([100, 200, 300]))
+            at_ms = rng.randint(0, 400)
         workload.append(Payment(
             payment_id=f"pay-{i}",
             sender=sender,
             receiver=receiver,
-            amount=rng.choice([100, 200, 300, 400, 500, 700]),
+            amount=amount,
             node_id=rng.randrange(nodes),
-            at_ms=rng.randint(0, 400),
+            at_ms=at_ms,
         ))
     return workload
 
@@ -354,11 +461,15 @@ class Cluster:
                  workload: list[Payment] | None = None,
                  faults: dict | None = None,
                  reads: list[ReadRequest] | None = None,
-                 nodes: int = 3) -> None:
+                 nodes: int = 3, profile: str = "uniform") -> None:
         if mode not in ("buggy", "fixed"):
             raise ValueError(f"mode must be 'buggy' or 'fixed', got {mode!r}")
         if payments < 0:
             raise ValueError("payments must be >= 0")
+        # Validated even with an explicit workload: the profile is the
+        # label the verdict/report carry for where the workload came
+        # from, and a typo should fail loudly, not mislabel a run.
+        self.profile = validate_profile(profile)
         # Same parameter name as the SDK's Machine(nodes=...).
         self.node_count = nodes
         self.quorum = quorum_size(nodes)  # validates nodes >= 1
@@ -408,7 +519,8 @@ class Cluster:
         # An explicit workload (e.g. a shrunk subset) is replayed as-is;
         # otherwise the seed's standard workload is generated.
         self.workload = (list(workload) if workload is not None
-                         else generate_workload(seed, payments, nodes=nodes))
+                         else generate_workload(seed, payments, nodes=nodes,
+                                                profile=profile))
         for p in self.workload:
             if not 0 <= p.node_id < nodes:
                 raise ValueError(
@@ -606,10 +718,17 @@ class Cluster:
                              lambda: self._restart(victim))
         # Final sync after everything settles (latest arrival ~650ms,
         # queued bursts and replication well before this; fault-window
-        # overrides in targeted tests can push it later).
+        # overrides in targeted tests can push it later). A long chain
+        # profile issues payments past the standard window (10ms per
+        # link), so the sync also waits for the last payment to have
+        # arrived and settled -- for standard workloads (last issue
+        # <= ~610ms even under hunt retiming) this term stays under
+        # 1500 and existing runs are unchanged.
+        last_issue = max((p.at_ms for p in self.workload), default=0)
         sync_at = max(1500, sched["pause_end"] + 500,
                       sched["restart_at"] + 500,
-                      sched["partition_heal"] + 500)
+                      sched["partition_heal"] + 500,
+                      last_issue + 800)
         # Periodic anti-entropy gossip: reachable replicas exchange
         # missing entries every 100ms. Without it a buggy replica that
         # missed one replication message would stay stale forever,
@@ -1117,6 +1236,7 @@ class Cluster:
             "seed": self.engine.seed,
             "nodes": self.node_count,
             "quorum": self.quorum,
+            "profile": self.profile,
             "ok": not problems,
             "problems": problems,
             "history_problems": history_problems,
