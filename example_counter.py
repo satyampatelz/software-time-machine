@@ -51,6 +51,7 @@ class FixedCounter:
 
     def _apply(self, ctx, op_id):
         if op_id in self.applied:
+            ctx.feature("duplicate-ignored")
             return  # duplicate delivery: already counted
         self.applied.add(op_id)
         for peer in range(3):
@@ -69,7 +70,10 @@ class FixedCounter:
         ctx.after(50, "gossip")
 
     def merge(self, ctx, op_ids):
+        before = len(self.applied)
         self.applied.update(op_ids)
+        if len(self.applied) > before:
+            ctx.feature("gossip-repair")
         return self.n
 
 

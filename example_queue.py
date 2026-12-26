@@ -134,6 +134,8 @@ class FixedQueue:
         return "ok"
 
     def store_job(self, ctx, job):
+        if job in self.jobs:
+            ctx.feature("duplicate-submit-ignored")
         if job not in self.jobs:  # idempotent: duplicate submit is fine
             self.jobs[job] = {"status": "pending", "owner": None,
                               "lease_until": 0, "token": None,
@@ -174,6 +176,8 @@ class FixedQueue:
             job for job, s in self.jobs.items()
             if s["status"] == "pending"
             or (s["status"] == "leased" and s["lease_until"] <= now))
+        if any(self.jobs[j]["status"] == "leased" for j in candidates):
+            ctx.feature("lease-expiry-seen")
         if not candidates or len(ctx.reachable_peers()) < MAJORITY:
             return
         for job in candidates:
@@ -263,6 +267,7 @@ class FixedQueue:
                 continue
             answers += 1
             if answer == "committed":
+                ctx.feature("completion-committed-elsewhere")
                 self.sync(ctx, [job], [job])
                 return "already committed elsewhere"
             if answer == "other":
@@ -286,6 +291,7 @@ class FixedQueue:
                     ctx.query(peer, "rollback_done", job, token)
                 except NodeUnavailable:
                     pass
+            ctx.feature("completion-rolled-back")
             return "completion not committed"
         self.counted.add(job)
         self.done_counts[job] = self.done_counts.get(job, 0) + 1

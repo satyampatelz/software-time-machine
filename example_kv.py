@@ -15,9 +15,10 @@ Read repair writes the winning entry back to reachable replicas.
 Majorities intersect, so an acknowledged put is always visible to a
 later quorum get.
 
-Invariant (client-visible): a get never returns a version older than
-the newest put acknowledged before the get was invoked. Returning
-"unavailable" is allowed; returning stale data is not.
+Invariant (client-visible): a get's answer must be explainable by
+some acknowledged put that no later acknowledged put (already acked
+before the get was invoked) superseded. Returning "unavailable" is
+allowed; returning stale data is not.
 """
 
 from sdk import Machine, NodeUnavailable, Op, search
@@ -50,8 +51,12 @@ class FixedKV:
         self.data = {}  # key -> (version, value)
 
     def put(self, ctx, key, value):
-        version = ctx.request_id  # workload order = version order
+        # Version by arrival time, not workload position: a retimed
+        # or duplicated (client-retry) put is a later write even if
+        # its value is older. request_id only breaks same-ms ties.
+        version = (ctx.now(), ctx.request_id)
         if len(ctx.reachable_peers()) < MAJORITY:
+            ctx.feature("quorum-write-rejected")
             return "rejected: no quorum"
         stored = []
         for peer in ctx.reachable_peers():
@@ -89,6 +94,7 @@ class FixedKV:
             except NodeUnavailable:
                 pass
         if len(answers) < MAJORITY:
+            ctx.feature("quorum-read-unavailable")
             return "unavailable"
         best = max((entry for _peer, entry in answers if entry),
                    default=None)
@@ -96,6 +102,7 @@ class FixedKV:
             return "missing"
         for peer, entry in answers:  # read repair
             if entry != best:
+                ctx.feature("read-repair")
                 try:
                     ctx.query(peer, "store", key, best[0], best[1])
                 except NodeUnavailable:
@@ -118,6 +125,12 @@ def workload():
 
 
 def no_stale_reads(replicas, history):
+    """A get must be explainable by some acknowledged put: the put
+    that wrote the returned value, with no other acknowledged put
+    definitely after it (invoked after it responded) and already
+    acknowledged before the get was invoked. This stays correct
+    when puts are concurrent, retimed, or duplicated by a client
+    retry -- cases where "newest value wins" is not the rule."""
     acked_puts = [h for h in history
                   if h["method"] == "put" and h["status"] == "ok"
                   and h["result"] == "ok"]
@@ -126,15 +139,28 @@ def no_stale_reads(replicas, history):
             continue
         if h["result"] in ("unavailable",):
             continue
-        newest_acked = max(
-            (p["args"][1] for p in acked_puts
-             if p["response_at"] <= h["invoke_at"]), default=None)
-        if newest_acked is None:
+        acked_before = [p for p in acked_puts
+                        if p["response_at"] <= h["invoke_at"]]
+        if not acked_before:
             continue
-        if h["result"] == "missing" or h["result"] < newest_acked:
+        if h["result"] == "missing":
+            return (f"stale read: get op-{h['op_id']} on node {h['node']} "
+                    f"returned 'missing', but put of "
+                    f"{acked_before[-1]['args'][1]} was already "
+                    f"acknowledged")
+        explainable = any(
+            p["args"][1] == h["result"]
+            and p["invoke_at"] <= h["response_at"]
+            and not any(q is not p
+                        and q["invoke_at"] >= p["response_at"]
+                        and q in acked_before
+                        for q in acked_puts)
+            for p in acked_puts)
+        if not explainable:
+            newest = max(acked_before, key=lambda p: p["response_at"])
             return (f"stale read: get op-{h['op_id']} on node {h['node']} "
                     f"returned {h['result']!r}, but put of "
-                    f"{newest_acked} was already acknowledged")
+                    f"{newest['args'][1]} was already acknowledged")
 
 
 def measure(factory, seeds=200):
