@@ -22,18 +22,34 @@ can be **replayed exactly**, event by event.
 - **Invariant checking** after the run: no negative balance, money is
   never created or destroyed, no payment applied twice, no expired
   payment committed, no corrupted WAL entry left undetected, and all
-  replicas converge to identical balances after sync.
+  replicas converge to identical balances after sync. Replicas also
+  run periodic anti-entropy gossip (every 100ms), so staleness is a
+  window -- partition, pause, crash -- not a permanent state.
+- A **client history checker** (`history.py`): every payment request
+  and balance read is recorded with invoke time, response, and
+  response time, then checked for what the customer was promised --
+  read-your-writes (after a commit ack, your next balance read
+  reflects it), monotonic reads (successive reads never go back in
+  time, by committed-seq watermark), no phantom commits (acked
+  committed = in the final set exactly once; acked rejected/lost =
+  never appears), ack honesty (a committed ack carries the commit
+  seq assigned before it was sent), and read consistency (the balance
+  shown matches the state the node claimed to reflect). This is
+  linearizability-style checking of those real-time properties, not
+  a full linearizability proof. Buggy reads hit a single possibly
+  stale replica; fixed reads are quorum reads with WAL catch-up.
 - A **CLI** (`cli.py`) to search seeds, replay a failure, write a JSON
   report with the full trace, and compare buggy vs fixed.
 - A **trace shrinker** (`shrink.py`): delta-debugging minimization that
   reduces a failing 40-payment workload to the smallest reproducing
-  case (seed 2 shrinks 40 -> 1 payment). This works because every
+  case (seed 2 shrinks 40 -> 3 payments). This works because every
   payment's fault decisions come from its own seeded RNG, so removing
   payments cannot change the fate of the ones that remain.
-- A **coverage-guided hunt** (`hunt.py`): every run reports which of 49
+- A **coverage-guided hunt** (`hunt.py`): every run reports which of 55
   coverage features it exercised (partition overlap, crash window,
   duplicate delivery, quorum reject, replica divergence, negative
-  balance, clock-skew expiry, pause queueing, checksum detection, ...). The hunt keeps a corpus of (seed, workload) genomes
+  balance, clock-skew expiry, pause queueing, checksum detection,
+  stale reads, history violations, ...). The hunt keeps a corpus of (seed, workload) genomes
   that discovered new features and mutates them -- payments retimed
   into the partition window, routed to the cut-off node, client-retry
   duplicates, same-sender bursts. Mutating the seed integer alone
@@ -61,9 +77,18 @@ Same workload, same faults, two implementations:
 Measured on this machine (500 seeds, 40 payments each):
 
 ```
-buggy: 294/500 seeds broke a rule
-fixed:   0/500 seeds broke a rule
+buggy: 430/500 seeds broke a rule (history violations: 387/500)
+fixed:   0/500 seeds broke a rule (history violations: 0/500)
 ```
+
+History violations are most of the buggy total: a system that acks a
+payment on one node and then answers balance reads from any single
+replica will show the customer a balance that does not reflect their
+own committed payment in most seeds (387/500), even with anti-entropy
+gossip repairing replicas every 100ms -- the partition, pause, and
+crash windows are enough. (Buggy totals rose from the previous
+batch's 294/500 because the history checker judges a new thing: what
+the customer saw, not just what the servers ended with.)
 
 Hunt vs blind search, same budget of 200 cluster runs, buggy mode
 (hunt searches a wider input space -- mutated workloads, not just
@@ -71,16 +96,17 @@ standard ones -- which is exactly the point of coverage guidance, and
 is stated here so the comparison is honest):
 
 ```
-blind sequential:  130 failures, 38/49 features
-hunt (guided):     173 failures, 40/49 features
+blind sequential:  182 failures, 44/55 features
+hunt (guided):     175 failures, 47/55 features
 ```
 
 Features only the hunt reached: `duplicate-payment-received`,
-`negative-balance`. In fixed mode the hunt found 0 failures in 200
-runs at 32/49 feature coverage. (Buggy failure counts rose from the
-previous batch's 132/500 because the three new faults -- clock skew,
-long pause, disk corruption -- each break buggy mode in ways the old
-fault set could not; fixed mode still breaks in 0/500.)
+`insufficient-reject`, `negative-balance`. The hunt now wins on
+coverage but not on failure count, and that is stated plainly:
+history violations make even blind search fail ~90% of seeds, near
+the ceiling, so failure count no longer discriminates -- coverage
+does. In fixed mode the hunt found 0 failures in 200 runs at 35/55
+feature coverage.
 
 ## Run it
 
@@ -91,8 +117,9 @@ python3 cli.py replay  --mode buggy --seed 2   # exact trace, twice
 python3 cli.py shrink  --mode buggy --seed 2   # 40 payments -> smallest case
 python3 cli.py hunt    --mode buggy --budget 200 --compare
 python3 cli.py run     --mode fixed --seed 42 --payments 60 --report report.json
+python3 cli.py run     --mode buggy --seed 0 --history   # what the customer saw
 python3 demo.py                              # the original 1-node example
-python3 -m unittest test_time_machine test_cluster test_shrink test_hunt test_faults -v
+python3 -m unittest test_time_machine test_cluster test_shrink test_hunt test_faults test_history -v
 ```
 
 No dependencies. Python 3.10+.
@@ -104,14 +131,20 @@ No dependencies. Python 3.10+.
 3. `cli.py` -- search / run / replay / compare / shrink / hunt, JSON reports.
 4. `shrink.py` -- delta-debugging workload minimization.
 5. `hunt.py` -- coverage-guided corpus + workload mutations.
-6. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
+6. `history.py` -- client-visible history recording + checker
+   (read-your-writes, monotonic reads, phantom commits, ack honesty,
+   read consistency).
+7. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
    single-node example: Ram has 1000, two payments of 700, balance -400.
-7. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
-   `test_hunt.py`, `test_faults.py` -- 36 tests, including fixed mode
-   surviving 500 seeds, replay being bit-identical, hunt beating blind
-   search on coverage, and targeted scenarios for each new fault
-   (expired payment accepted under clock skew, pause-burst overdraft,
-   corrupted WAL replayed vs checksum-detected and recovered).
+8. `test_cluster.py`, `test_time_machine.py`, `test_shrink.py`,
+   `test_hunt.py`, `test_faults.py`, `test_history.py` -- 51 tests,
+   including fixed mode surviving 500 seeds with a clean client
+   history, replay being bit-identical, hunt beating blind search on
+   coverage, targeted scenarios for each fault (expired payment
+   accepted under clock skew, pause-burst overdraft, corrupted WAL
+   replayed vs checksum-detected and recovered), and a targeted
+   stale-read scenario (buggy breaks read-your-writes and monotonic
+   reads, fixed quorum read does not).
 
 ## Why this matters
 
@@ -128,5 +161,6 @@ why" into "seed 2, one payment, here is the exact moment it broke."
       per-entry WAL checksums
 - [x] Multi-node ledger with quorum commit
 - [x] Coverage-guided seed search instead of blind seeds
+- [x] Client history checker: what the customer saw must be true
 - [ ] SDK so a real service can run inside the machine
 - [x] Shrink a failing trace to the smallest reproducing case
