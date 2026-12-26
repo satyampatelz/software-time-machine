@@ -58,7 +58,8 @@ the same world at every level, just with the dial turned.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
+from operator import attrgetter
 from typing import Callable
 
 from engine import Engine
@@ -286,7 +287,7 @@ def fault_schedule(seed: int, nodes: int = 3,
             and crash_enabled}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Payment:
     """One workload item. A workload is a plain list of these, so the
     shrinker can replay any subset of it unchanged."""
@@ -435,7 +436,7 @@ def generate_workload(seed: int, payments: int,
     return workload
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ReadRequest:
     """One client balance read. The client is the account owner reading
     their own balance -- the read-your-writes promise applies to them."""
@@ -466,7 +467,7 @@ def generate_reads(seed: int, count: int,
     return reads
 
 
-@dataclass
+@dataclass(slots=True)
 class Entry:
     seq: int
     payment_id: str
@@ -496,16 +497,47 @@ class Entry:
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     def checksum_ok(self) -> bool:
+        # Fast path first: gossip calls this ~1M times per 400 runs,
+        # almost always on an unchanged entry whose string fields are
+        # the very objects the cache key holds (WAL copies share them),
+        # so identity checks settle it without building a key tuple.
+        # Anything else falls through to the full key comparison, so
+        # a flipped field (disk corruption) still invalidates.
+        cache = self._ok_cache
+        if cache is not None:
+            key, ok = cache
+            if (key[4] == self.amount and key[0] == self.seq
+                    and key[1] is self.payment_id
+                    and key[2] is self.sender
+                    and key[3] is self.receiver
+                    and key[5] is self.checksum):
+                return ok
+            if key == (self.seq, self.payment_id, self.sender,
+                       self.receiver, self.amount, self.checksum):
+                return ok
         key = (self.seq, self.payment_id, self.sender, self.receiver,
                self.amount, self.checksum)
-        if self._ok_cache is not None and self._ok_cache[0] == key:
-            return self._ok_cache[1]
         ok = self.checksum == self.compute_checksum()
         self._ok_cache = (key, ok)
         return ok
 
+    def copy(self) -> "Entry":
+        """This node's own disk copy of the entry (see Node.apply).
 
-@dataclass
+        Manual construction instead of dataclasses.replace: apply()
+        copies on every replication, and replace() re-inspects the
+        dataclass fields on each call. The checksum verdict cache
+        carries over -- the copy's fields are identical, so the
+        verdict is too (and its key holds the same string objects,
+        which is what checksum_ok's identity fast path relies on).
+        """
+        entry = Entry(self.seq, self.payment_id, self.sender,
+                      self.receiver, self.amount, self.checksum)
+        entry._ok_cache = self._ok_cache
+        return entry
+
+
+@dataclass(slots=True)
 class Node:
     node_id: int
     balances: dict[str, int]
@@ -520,24 +552,60 @@ class Node:
     # delivered in a burst when the node wakes.
     pause_queue: list[tuple[str, Callable[[], str]]] = field(
         default_factory=list)
+    # Derived indexes, maintained wherever wal/apply_count change
+    # (apply, restart, final-sync scrub). They exist so the hot paths
+    # never scan: apply() used to list-scan the WAL with dataclass
+    # equality on every replication, and the per-event coverage
+    # observer scanned every apply_count. compare=False: derived
+    # state is not part of what a node *is*.
+    _wal_seqs: set[int] = field(default_factory=set, compare=False,
+                                repr=False)
+    max_apply_count: int = field(default=0, compare=False, repr=False)
 
     def local_now(self, true_now: int, synced: bool) -> int:
         return true_now + (self.synced_skew_ms if synced
                            else self.clock_skew_ms)
 
+    def has_wal_entry(self, entry: Entry) -> bool:
+        """Is an entry equal to this one already on this node's disk?
+
+        The seq set answers "no" in O(1) for the common case (a new
+        entry); the list scan only runs when the seq is present,
+        which is exactly the duplicate-replication case it must
+        confirm by full equality (a corrupted copy has the same seq
+        but is not equal, and must not count as having the entry).
+        """
+        return entry.seq in self._wal_seqs and entry in self.wal
+
+    def append_wal(self, entry: Entry) -> None:
+        self.wal.append(entry)
+        self._wal_seqs.add(entry.seq)
+
+    def discard_wal_entry(self, entry: Entry) -> None:
+        self.wal.remove(entry)
+        # Another copy with the same seq may remain (buggy duplicate
+        # deliveries write separate entries); only drop the seq when
+        # no entry carries it any more.
+        if all(e.seq != entry.seq for e in self.wal):
+            self._wal_seqs.discard(entry.seq)
+
     def apply(self, entry: Entry, idempotent: bool) -> str:
-        if entry in self.wal:
+        if self.has_wal_entry(entry):
             return "duplicate replication of same entry ignored"
         if idempotent and entry.payment_id in self.applied:
             return "duplicate ignored (idempotency key)"
         self.balances[entry.sender] -= entry.amount
         self.balances[entry.receiver] += entry.amount
         self.applied.add(entry.payment_id)
-        self.apply_count[entry.payment_id] = self.apply_count.get(entry.payment_id, 0) + 1
-        if entry not in self.wal:
-            # Each node keeps its own copy on its own disk: corrupting
-            # one node's WAL must not corrupt the others'.
-            self.wal.append(replace(entry))
+        count = self.apply_count.get(entry.payment_id, 0) + 1
+        self.apply_count[entry.payment_id] = count
+        if count > self.max_apply_count:
+            self.max_apply_count = count
+        # Each node keeps its own copy on its own disk: corrupting
+        # one node's WAL must not corrupt the others'. (The duplicate
+        # check above already proved no equal entry is on disk, so
+        # appending unconditionally here matches the old scan.)
+        self.append_wal(entry.copy())
         return f"applied {entry.payment_id}: {entry.sender}->{entry.receiver} {entry.amount}"
 
     def crash(self) -> str:
@@ -556,12 +624,16 @@ class Node:
         corrupted = [e for e in self.wal if not e.checksum_ok()]
         if verify_checksum and corrupted:
             self.wal = [e for e in self.wal if e.checksum_ok()]
+            self._wal_seqs = {e.seq for e in self.wal}
         else:
             corrupted = corrupted if not verify_checksum else []
         self.balances = {name: START_BALANCE for name in ACCOUNTS}
         self.applied = set()
         self.apply_count = {}
-        for entry in sorted(self.wal, key=lambda e: e.seq):
+        # Replay below sets every count to 1, so the max is 1 when
+        # the WAL is non-empty and 0 when it is empty.
+        self.max_apply_count = 1 if self.wal else 0
+        for entry in sorted(self.wal, key=attrgetter("seq")):
             self.balances[entry.sender] -= entry.amount
             self.balances[entry.receiver] += entry.amount
             self.applied.add(entry.payment_id)
@@ -796,8 +868,7 @@ class Cluster:
             # in the union, and answering would show a balance that
             # silently omits a committed payment. Reject safely
             # instead; anti-entropy repairs the gap after the heal.
-            self._quorum_catch_up(peers)
-            missing = self._quorum_missing_seqs(peers)
+            missing = self._quorum_catch_up(peers)
             if missing:
                 self.features.add("read-rejected")
                 hist.status = "rejected"
@@ -830,20 +901,34 @@ class Cluster:
                 f"(watermark {hist.watermark}, "
                 f"{hist.detail})")
 
-    def _quorum_catch_up(self, peers: list[Node]) -> None:
+    def _quorum_catch_up(self, peers: list[Node]) -> list[int]:
         """Peers exchange WALs so every peer has applied every entry
         any of them has. Any two quorums intersect, so no committed
         entry can be missing from the union -- unless the only
         intersecting copy failed its checksum (disk corruption) and
-        was filtered out; _quorum_missing_seqs detects that case."""
+        was filtered out. Returns the seq gaps in the union (see
+        _quorum_missing_seqs), computed from the same scan: applying
+        checksum-valid entries cannot change the union's seq set, so
+        the gaps before catch-up are the gaps after it, and callers
+        need not rescan every WAL to ask."""
         # Only checksum-valid entries are exchanged: a corrupted disk
         # copy must never spread to peers through catch-up.
         union = {e.payment_id: e for peer in peers for e in peer.wal
                  if e.checksum_ok()}
+        entries = sorted(union.values(), key=attrgetter("seq"))
+        union_pids = union.keys()
         for peer in peers:
-            for entry in sorted(union.values(), key=lambda e: e.seq):
-                if entry.payment_id not in peer.applied:
-                    peer.apply(entry, idempotent=True)
+            # Set difference in C beats scanning every entry per peer
+            # in Python; apply order (seq order) is unchanged.
+            missing_pids = union_pids - peer.applied
+            if missing_pids:
+                for entry in entries:
+                    if entry.payment_id in missing_pids:
+                        peer.apply(entry, idempotent=True)
+        seqs = {e.seq for e in entries}
+        if not seqs:
+            return []
+        return [s for s in range(1, max(seqs) + 1) if s not in seqs]
 
     def _quorum_missing_seqs(self, peers: list[Node]) -> list[int]:
         """Seq gaps in the quorum's checksum-valid WAL union.
@@ -935,17 +1020,35 @@ class Cluster:
         if self.faults.get("replication_drop_all"):
             return "gossip dropped (fault override)"
         repaired = 0
+        # Every node on the same side of a partition reaches the same
+        # peer set, so its WAL union is the same set of entries --
+        # repairing peers from it only copies entries already in the
+        # union. Computing the union (and checksum-verifying every
+        # WAL entry in it) once per peer set instead of once per node
+        # removes most of gossip's cost; the repairs, their order,
+        # and the count are unchanged.
+        unions: dict[tuple[int, ...],
+                     tuple[list[Entry], set[str]]] = {}
         for node in self.nodes:
             if not node.alive or node.paused:
                 continue
             peers = self.reachable(node.node_id)
-            union = {e.payment_id: e for peer in peers for e in peer.wal
-                     if e.checksum_ok()}
+            key = tuple(peer.node_id for peer in peers)
+            cached = unions.get(key)
+            if cached is None:
+                union = {e.payment_id: e for peer in peers
+                         for e in peer.wal if e.checksum_ok()}
+                entries = sorted(union.values(), key=attrgetter("seq"))
+                cached = (entries, set(union))
+                unions[key] = cached
+            entries, union_pids = cached
             for peer in peers:
-                for entry in sorted(union.values(), key=lambda e: e.seq):
-                    if entry.payment_id not in peer.applied:
-                        peer.apply(entry, idempotent=True)
-                        repaired += 1
+                missing_pids = union_pids - peer.applied
+                if missing_pids:
+                    for entry in entries:
+                        if entry.payment_id in missing_pids:
+                            peer.apply(entry, idempotent=True)
+                            repaired += 1
         if repaired:
             self.features.add("anti-entropy-gossip")
         return f"gossip repaired {repaired} missing entries"
@@ -1159,13 +1262,12 @@ class Cluster:
         # (Checking the "most applied" node's balance alone would be a
         # stale-read bug: it can miss the one entry that drained the
         # account while having applied many others.)
-        self._quorum_catch_up(peers)
+        missing = self._quorum_catch_up(peers)
         # Same seq-gap guard as the quorum read: if the union is
         # missing a committed entry (its intersecting copy was
         # corrupted), the balance check below would decide from
         # state that silently omits that payment -- an overdraft
         # waiting to happen. Reject safely; gossip/sync repairs.
-        missing = self._quorum_missing_seqs(peers)
         if missing:
             self.features.add("quorum-reject")
             self.rejected += 1
@@ -1340,7 +1442,7 @@ class Cluster:
 
     def _sync(self) -> str:
         """Anti-entropy: every live node learns every committed entry."""
-        entries = sorted(self.committed.values(), key=lambda e: e.seq)
+        entries = sorted(self.committed.values(), key=attrgetter("seq"))
         notes = []
         for node in self.nodes:
             if self.fixed:
@@ -1349,10 +1451,11 @@ class Cluster:
                 # replaced with the committed entry.
                 for bad in [e for e in node.wal if not e.checksum_ok()]:
                     self.features.add("checksum-mismatch-detected")
-                    node.wal.remove(bad)
+                    node.discard_wal_entry(bad)
                     true_entry = self.committed.get(bad.payment_id)
-                    if true_entry is not None and true_entry not in node.wal:
-                        node.wal.append(replace(true_entry))
+                    if true_entry is not None and \
+                            not node.has_wal_entry(true_entry):
+                        node.append_wal(true_entry.copy())
                         self.features.add("corruption-recovered-from-peers")
             if not node.alive:
                 # Same restart path as the scheduled restart, checksum
@@ -1369,19 +1472,26 @@ class Cluster:
     # -- run + verdict -------------------------------------------------
     def _observe(self) -> None:
         """Coverage observed after every event (divergence is transient:
-        replicas may disagree mid-run and still converge by the end)."""
-        # Balances dicts are always built in ACCOUNTS order, so the
-        # values tuple identifies a snapshot (this runs per event).
-        snapshots = {tuple(n.balances.values()) for n in self.nodes}
-        if len(snapshots) > 1:
-            self.features.add("replica-divergence")
-        if len(snapshots) >= 3:
-            self.features.add("divergence-3way")
+        replicas may disagree mid-run and still converge by the end).
+
+        Runs per event, so it stays O(nodes): balance dicts compare
+        in C, min() scans values in C, and double-apply reads the
+        node's maintained max_apply_count instead of scanning every
+        count. Same features as the snapshot-tuple version.
+        """
+        distinct: list[dict[str, int]] = []
         for node in self.nodes:
-            if any(b < 0 for b in node.balances.values()):
+            balances = node.balances
+            if balances not in distinct:
+                distinct.append(balances)
+            if min(balances.values()) < 0:
                 self.features.add("negative-balance")
-            if any(c > 1 for c in node.apply_count.values()):
+            if node.max_apply_count > 1:
                 self.features.add("double-apply")
+        if len(distinct) > 1:
+            self.features.add("replica-divergence")
+        if len(distinct) >= 3:
+            self.features.add("divergence-3way")
 
     def run(self) -> dict:
         self.engine.run(after_each=self._observe)
