@@ -24,6 +24,12 @@ class PaymentSystem:
         return sum(self.balances.values())
 
     def authorize(self, payment_id: str, sender: str, receiver: str, amount: int) -> str:
+        if amount <= 0:
+            return f"rejected (amount must be positive, got {amount})"
+        if sender not in self.balances or receiver not in self.balances:
+            return f"rejected (unknown account {sender!r}->{receiver!r})"
+        if sender == receiver:
+            return "rejected (self-payment is not allowed)"
         if self.fixed:
             return self._settle_atomic(payment_id, sender, receiver, amount)
         if self.balances[sender] >= amount:

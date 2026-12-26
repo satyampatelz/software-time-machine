@@ -160,6 +160,8 @@ def generate_workload(seed: int, payments: int) -> list[Payment]:
     Generated once and then treated as data: removing payments from the
     list (shrinking) never regenerates or alters the remaining ones.
     """
+    if payments < 0:
+        raise ValueError("payments must be >= 0")
     rng = Engine(seed).rng_for("workload")
     workload = []
     for i in range(payments):
@@ -189,6 +191,8 @@ class ReadRequest:
 def generate_reads(seed: int, count: int) -> list[ReadRequest]:
     """Seed-driven balance reads interleaved with the payments, from
     their own RNG stream so they never shift payment/fault decisions."""
+    if count < 0:
+        raise ValueError("read count must be >= 0")
     rng = Engine(seed).rng_for("reads")
     reads = []
     for _ in range(count):
@@ -314,7 +318,10 @@ class Cluster:
                  workload: list[Payment] | None = None,
                  faults: dict | None = None,
                  reads: list[ReadRequest] | None = None) -> None:
-        assert mode in ("buggy", "fixed")
+        if mode not in ("buggy", "fixed"):
+            raise ValueError(f"mode must be 'buggy' or 'fixed', got {mode!r}")
+        if payments < 0:
+            raise ValueError("payments must be >= 0")
         self.mode = mode
         self.fixed = mode == "fixed"
         self.engine = Engine(seed)
@@ -341,6 +348,11 @@ class Cluster:
         # otherwise the seed's standard workload is generated.
         self.workload = (list(workload) if workload is not None
                          else generate_workload(seed, payments))
+        for p in self.workload:
+            if not 0 <= p.node_id < 3:
+                raise ValueError(
+                    f"payment {p.payment_id}: node_id {p.node_id} "
+                    f"out of range 0..2")
         # Client-visible history: every payment request and balance
         # read, with invoke/response times and what the client was
         # told. Checked in verdict() by history.check_history.
@@ -414,6 +426,11 @@ class Cluster:
             )
 
     def _read(self, request: ReadRequest, hist: ReadHistory) -> str:
+        if request.account not in ACCOUNTS:
+            hist.response_ms = self.engine.now
+            hist.status = "rejected"
+            hist.detail = f"unknown account {request.account!r}"
+            return f"read rejected: unknown account {request.account!r}"
         node = self.nodes[request.node_id]
         if node.paused:
             # Frozen node: the read queues and is answered on wake with
@@ -665,6 +682,21 @@ class Cluster:
     def _receive(self, pid: str, sender: str, receiver: str, amount: int,
                  node_id: int, deadline_ms: int,
                  hist: PaymentHistory) -> str:
+        # Input validation, same in both modes: a malformed payment is
+        # rejected cleanly and never reaches the ledger. (A negative
+        # amount would otherwise run the transfer backwards and create
+        # money for the sender; an unknown account used to crash.)
+        invalid = None
+        if amount <= 0:
+            invalid = f"amount must be positive, got {amount}"
+        elif sender not in ACCOUNTS or receiver not in ACCOUNTS:
+            invalid = f"unknown account {sender!r}->{receiver!r}"
+        elif sender == receiver:
+            invalid = "self-payment is not allowed"
+        if invalid is not None:
+            self.rejected += 1
+            self._answer(hist, "rejected", detail=f"invalid: {invalid}")
+            return f"invalid payment rejected: {invalid}"
         node = self.nodes[node_id]
         if node.paused:
             # Frozen node: the message queues and is only seen on wake,
