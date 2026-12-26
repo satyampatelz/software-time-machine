@@ -107,7 +107,7 @@ comparisons attributable to the payment shape. A long chain issues
 payments past the standard window (10 ms per link), so the final sync
 waits for the last issue time; for standard workloads that term never
 binds and existing runs are unchanged. Measured (500 seeds each):
-fixed 0/500 under every profile; buggy 430–466/500, with
+fixed 0/500 under every profile; buggy 455–478/500, with
 negative-balance seeds going from 0/2000 under `uniform` to 346/500
 under `hot-account` (RESULTS.md). Replicas run anti-entropy gossip every 100 virtual ms —
 reachable replicas exchange missing WAL entries (checksum-valid ones
@@ -123,7 +123,7 @@ only) — plus a final sync after all fault windows close.
 | Replication | Best-effort, 25% of replication messages dropped | Applied to the reachable quorum at commit; gossip + catch-up repair the rest |
 | Clock / expiry | Trusts its own clock (raw skew up to ±200 ms) | Synced clocks (residual ≤ ±20 ms) + quorum time-interval expiry (below) |
 | WAL on restart | Replayed unchecked | Checksum verified; corrupted entries quarantined and recovered from peers |
-| Balance reads | Single, possibly stale, replica | Quorum read with WAL catch-up before answering |
+| Balance reads | Single, possibly stale, replica | Quorum read with WAL catch-up before answering; seq-gap in the quorum union (corrupted intersecting copy) rejects safely |
 
 The buggy mode is not a strawman of one bug; it is the compound of the
 classic mistakes, so each fault below has something real to break.
@@ -209,7 +209,7 @@ Every payment request and balance read is recorded as the client saw it:
 invoke time, response (committed / rejected / lost / duplicate-ignored,
 with commit seq), response time; reads record the balance shown, the
 serving node's applied-seq watermark, and the set of payments reflected.
-Five properties are checked:
+Six properties are checked:
 
 1. **Read-your-writes** — after a client is acked "committed", its next
    read of the sender account reflects that payment.
@@ -224,13 +224,64 @@ Five properties are checked:
 5. **Read consistency** — the balance shown equals the balance implied
    by the state the serving node claimed to reflect, and the watermark
    covers every reflected commit.
+6. **Serializability (total order)** — one total order of the
+   acked-committed payments and successful reads explains the whole
+   history: it extends real-time order (responded-before-invoked comes
+   first), every read's balance equals the prefix balance from applying
+   exactly the payments before it, and the ack seq order itself is such
+   an order. The seq is the system's own claim of a total order, so a
+   history that only some *other* order explains still fails: the
+   numbering lied to the customer.
 
-This is linearizability-*style* checking of those real-time properties,
-not a full linearizability proof over all histories — stated plainly
-because the difference matters. It is also where most buggy failures now
-come from: acking on one node and reading from any single replica breaks
-read-your-writes in 387/500 seeds even with gossip repairing replicas
+Property 6 is checked in two stages. First the seq order is verified
+directly as a candidate serialization — polynomial: real-time order
+between payments by sweep line, each read placed at a prefix position
+of the seq order inside its real-time bounds where the prefix balance
+matches, read positions monotone in real-time order (greedy
+smallest-first is optimal because positions only constrain successors
+from below). Fixed mode always passes here, so its checking stays fast
+and exact. If the seq order fails, that violation is already proven;
+a bounded backtracking search (Wing-Gong style: place operations
+respecting real-time precedence, read balances checked at placement,
+dead-state memoization on the placed set, forward checking that each
+unplaced read's balance is still reachable, 5000-step cap) then decides
+whether *any* total order explains the history, so the report
+distinguishes "seq numbering lied, history explainable" from "no order
+explains what the customer saw". Hitting the cap is reported as
+inconclusive, never as a pass or a proof — measured at B16, 5 of 500
+buggy seeds were inconclusive, 379 had no explaining order at all, and
+25 were seq-only lies. Reductions keep the search exact: payments
+affecting no read account, payments forced after every read, and
+payments forced before every read (applied up front) are removed,
+because each can always be re-inserted respecting real-time order
+without changing any read balance.
+
+What this proves and does not: for *this* ledger's operation set
+(payments + balance reads), property 6 is a genuine total-order /
+linearizability-style check over the recorded history, strictly
+stronger than properties 1–5 — it catches cross-client stale reads
+(e.g. the *receiver* reading after the sender's ack) that
+read-your-writes does not cover. It is not a general linearizability
+checker for arbitrary operations or user services, rejected/lost
+payments are judged by properties 3–4 rather than placed in the order,
+and a balance that coincidentally matches a prefix passes even if the
+serving node's seen set was not that prefix (property 5 judges the
+seen set separately). It is also where most buggy failures now come
+from: acking on one node and reading from any single replica breaks
+serializability in 409/500 seeds even with gossip repairing replicas
 every 100 ms, because the partition/pause/crash windows are enough.
+
+The checker also earned its keep on fixed mode: under `brutal`
+intensity it caught a quorum read answering a balance that omitted a
+committed payment (seed 145) — the only quorum copy of that entry was
+the disk-corrupted one, so checksum-filtered catch-up left a seq gap
+in the quorum union and quorum intersection alone did not save the
+read. Fixed mode now detects the gap (seqs are contiguous from 1, so
+a union holding seq *k* but missing a lower seq is provably
+incomplete) and rejects the read — and, by the same guard, a payment
+whose balance check would decide from incomplete state — safely
+instead of answering from it. Safety over liveness, again measured in
+RESULTS.md.
 
 ## Coverage features and the hunt
 
@@ -275,9 +326,9 @@ therefore hunts whale-shaped workloads (blind comparison included).
 Comparing profiles means one hunt per profile, so every failure a hunt
 reports is attributable to the shape the user asked about.
 
-Measured (budget 200, buggy): hunt 175 failures at 47/60 features vs
-blind 182 failures at 44/60. The hunt wins coverage, not failure count —
-history violations make even blind search fail ~90% of seeds, near the
+Measured (budget 200, buggy): hunt 183 failures at 47/60 features vs
+blind 190 failures at 44/60. The hunt wins coverage, not failure count —
+history violations make even blind search fail ~95% of seeds, near the
 ceiling, so coverage is the discriminating metric. In fixed mode the
 hunt found 0 failures in 200 runs at 35/60 coverage: it is also a
 false-alarm check on the fixed implementation.
@@ -373,10 +424,11 @@ seeds per second with zero behavioural drift:
   Even cluster sizes are allowed but waste a node (4 nodes need a
   quorum of 3, like 5). A single node (`--nodes 1`, quorum 1) cannot
   be partitioned and cannot survive disk corruption -- there is no
-  replica to recover a corrupted WAL entry from, measured at 19/200
-  fixed-mode seeds, every one a corruption seed. Generalizing to N
-  kept default-3 runs bit-identical (same trace hashes and compare
-  numbers), pinned by `test_nodes.py`.
+  replica to recover a corrupted WAL entry from, measured at 3/200
+  fixed-mode seeds (19/200 before the seq-gap guard; the remaining
+  losses are highest-seq entries, which leave no gap to detect),
+  every one a corruption seed. Generalizing to N kept default-3
+  runs bit-identical (same trace hashes), pinned by `test_nodes.py`.
 - **TrueTime-style interval expiry.** No single clock is trusted. Fixed
   mode syncs clocks to a ±20 ms residual bound and commits only when the
   quorum's time interval proves the deadline has not passed; uncertainty
@@ -425,7 +477,10 @@ inside a single process. This project does none of that:
   protocol: quorum apply is atomic in virtual time, there is no leader
   election, log matching, or membership change. It demonstrates why the
   buggy shape fails and what property fixes it; it is not Raft.
-- **History checking is property-based**, not full linearizability
+- **History checking is ledger-specific**: properties 1–5 are
+  real-time properties and property 6 is a total-order check, but
+  only over this ledger's payments and balance reads — not a general
+  linearizability checker for arbitrary operations or SDK services
   (above).
 - **Coverage is hand-defined features**, not code coverage. A feature
   nobody wrote down is a corner the hunt cannot aim at.

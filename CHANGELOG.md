@@ -9,6 +9,27 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **Serializability checker** (history property 6 in `history.py`;
+  `test_serializability.py` adds 15 tests, suite now 182): a single
+  total order of acked-committed payments + successful reads must
+  explain the history -- extending real-time order, every read
+  balance equal to its prefix balance -- and the ack seq order
+  itself must be such an order, because the seq is the system's own
+  claim of one. The seq order is verified directly as a candidate
+  serialization (polynomial; fixed mode always passes here); if it
+  fails, a bounded Wing-Gong-style search (5000-step cap, dead-state
+  memoization, forward checking) decides whether any other order
+  explains the history, reporting inconclusive honestly at the cap
+  instead of guessing. New breakdown class
+  `history:serializability`. Measured: buggy serializability
+  violations in 409/500 seeds (379 no explaining order, 25 seq-only
+  lies, 5 inconclusive), so buggy totals rose 430/500 -> 455/500
+  (history 387 -> 430) and 1768/2000 -> 1853/2000 -- the checker got
+  stricter, the buggy system did not change; fixed stayed 0/500 and
+  0/2000. Spot checks: buggy brutal 192/200, hot-account 194/200;
+  fixed brutal and hot-account 0/200 each. Hunt budget 200: buggy
+  183 failures 47/60 vs blind 190, 44/60; budget 1000: 949 vs 910.
+  Shrink seed 2 still 40 -> 3 payments.
 - **Fault intensity levels** (`--intensity` on run/replay/search/
   compare/shrink/hunt/breakdown; `Cluster(intensity=...)`,
   `fault_schedule(..., intensity=...)`): `mild` (partition/crash/
@@ -74,6 +95,17 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Fixed
 
+- **Fixed-mode seq-gap guard** (`cluster.py`): the serializability
+  checker caught a real fixed-mode bug under brutal faults (seed
+  145) -- a quorum read answered a balance omitting a committed
+  payment whose only quorum copy was the disk-corrupted one, so
+  checksum-filtered catch-up silently left a gap. Fixed reads and
+  payments now reject safely when the quorum WAL union has a seq
+  gap (seqs are contiguous from 1, so a gap is provably incomplete
+  state) instead of deciding from it. Fixed stayed 0/500 at every
+  intensity/profile/cluster size; single-node fixed corruption
+  failures dropped 19/200 -> 3/200 (the rest lose the highest-seq
+  entry, which leaves no gap to detect).
 - **Hardening pass** (`test_hardening.py`, 22 tests; suite now 90):
   invalid payments (zero/negative amount, unknown account,
   self-payment) are rejected cleanly in both modes -- previously a

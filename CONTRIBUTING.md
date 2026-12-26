@@ -42,7 +42,7 @@ Quick manual checks worth running after touching the cluster, hunt, or
 shrinker:
 
 ```bash
-python3 cli.py compare --seeds 500            # buggy 430/500, fixed 0/500
+python3 cli.py compare --seeds 500            # buggy 455/500, fixed 0/500
 python3 cli.py hunt --mode buggy --budget 200 --compare
 python3 cli.py shrink --mode buggy --seed 2   # 40 -> 3 payments
 python3 example_counter.py && python3 example_kv.py
