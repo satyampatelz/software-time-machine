@@ -275,13 +275,25 @@ No dependencies. Python 3.10+.
     `.github/workflows/tests.yml` -- CI on every push/PR: Python
     3.10/3.11/3.12, installs the package, runs the full test suite,
     a compare smoke test, and the examples. `LICENSE` -- MIT.
+12. `ARCHITECTURE.md` -- how determinism, faults, invariants, hunt,
+    shrinker, and the SDK work, and the honest limits vs hypervisor
+    DST. `CONTRIBUTING.md` -- setup, tests, determinism rules,
+    checklists for adding a fault/feature/invariant.
+    `CHANGELOG.md` -- release history with measured numbers.
 
 ## Why this matters
 
 Rare ordering bugs crash payment systems, double-charge customers, and
 corrupt databases in production -- and afterwards nobody can reproduce
 them. Deterministic simulation turns "it happened once, nobody knows
-why" into "seed 2, one payment, here is the exact moment it broke."
+why" into "seed 2, three payments, here is the exact moment it broke."
+
+How it works under the hood — determinism, the fault model, invariants,
+hunt/shrinker/SDK design, and honest limitations vs hypervisor-based
+DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
+(especially the determinism rules) are in
+[CONTRIBUTING.md](CONTRIBUTING.md); release history in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Roadmap
 
@@ -296,3 +308,4 @@ why" into "seed 2, one payment, here is the exact moment it broke."
 - [x] Shrink a failing trace to the smallest reproducing case
 - [x] Packaging (`pip install .`, `time-machine` command) + CI on
       Python 3.10/3.11/3.12
+- [x] Docs: ARCHITECTURE.md, CONTRIBUTING.md, CHANGELOG.md
