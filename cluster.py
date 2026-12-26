@@ -1,4 +1,10 @@
-"""A 3-node replicated payment ledger running inside the time machine.
+"""An N-node replicated payment ledger running inside the time machine.
+
+The cluster size is configurable (``nodes=3`` by default; 5 and 7 are
+the interesting larger sizes, 1 is a degenerate single node). A quorum
+is a majority: ``floor(N/2) + 1``. Even sizes are allowed but waste a
+node -- 4 nodes need a quorum of 3, exactly like 5 -- so odd sizes are
+the sensible choice, same as in real quorum systems.
 
 Two modes, same workload, same faults:
 
@@ -8,8 +14,8 @@ Two modes, same workload, same faults:
   without checking it. This is how real systems double-spend during a
   network partition, accept expired payments, and resurrect corrupted
   disk state.
-* ``fixed`` -- a payment commits only with a quorum (2 of 3 nodes
-  reachable), check-and-debit is atomic, every payment has an
+* ``fixed`` -- a payment commits only with a quorum (a majority of
+  nodes reachable; 2 of 3 by default), check-and-debit is atomic, every payment has an
   idempotency key, clocks are synced (small residual offset) and expiry
   is decided from the quorum's time interval -- commit only when even
   the latest possible true time is before the deadline -- and every WAL
@@ -62,7 +68,8 @@ SYNCED_SKEW_BOUND_MS = 20
 FEATURES = frozenset({
     "payment-received", "duplicate-payment-received", "big-payment",
     "payment-committed", "commit-during-partition",
-    "quorum-2", "quorum-3", "quorum-reject",
+    "quorum-1", "quorum-2", "quorum-3", "quorum-4", "quorum-5",
+    "quorum-6", "quorum-7", "quorum-reject",
     "insufficient-reject", "node-down-reject",
     "partition-payment", "partitioned-node-payment",
     "majority-side-payment", "partition-healed",
@@ -90,29 +97,54 @@ FEATURES = frozenset({
 })
 
 
-def fault_schedule(seed: int) -> dict:
+def quorum_size(nodes: int) -> int:
+    """Majority quorum for ``nodes`` replicas: floor(N/2) + 1."""
+    if not isinstance(nodes, int) or isinstance(nodes, bool) or nodes < 1:
+        raise ValueError(f"nodes must be an integer >= 1, got {nodes!r}")
+    return nodes // 2 + 1
+
+
+def fault_schedule(seed: int, nodes: int = 3) -> dict:
     """The fault timeline for a seed, from its own RNG stream.
 
     Pure function of the seed: the hunt mutations use it to aim
     payments into the partition / crash windows on purpose.
-    Draw order matches the original inline schedule exactly.
+
+    For the default ``nodes=3`` the draw order and values match the
+    original inline schedule exactly, so every existing seed produces
+    the identical run (same trace hash) as before N-node support.
+    For other sizes the partition cuts off a seed-chosen minority
+    subset (size < quorum, so the majority side can still commit in
+    fixed mode and the minority side provably cannot); a single node
+    cannot be partitioned at all.
     """
+    quorum = quorum_size(nodes)
     rng = Engine(seed).rng_for("faults")
-    cut = rng.randrange(3)
+    cut = rng.randrange(nodes)
+    if nodes == 3:
+        partition_nodes = [cut]
+    elif quorum == 1:
+        partition_nodes = []
+    else:
+        size = rng.randint(1, quorum - 1)
+        others = [n for n in range(nodes) if n != cut]
+        partition_nodes = sorted([cut] + rng.sample(others, size - 1))
     start, heal = rng.randint(50, 150), rng.randint(300, 450)
-    victim = rng.randrange(3)
+    victim = rng.randrange(nodes)
     crash_at = rng.randint(80, 250)
     restart_at = crash_at + rng.randint(50, 150)
     # B3 faults, drawn after the original schedule so the partition /
     # crash timeline for a seed is unchanged from earlier batches.
     clock_skews = [rng.randint(-MAX_CLOCK_SKEW_MS, MAX_CLOCK_SKEW_MS)
-                   for _ in range(3)]
+                   for _ in range(nodes)]
     synced_skews = [rng.randint(-SYNCED_SKEW_BOUND_MS, SYNCED_SKEW_BOUND_MS)
-                    for _ in range(3)]
-    pause_node = rng.randrange(3)
+                    for _ in range(nodes)]
+    pause_node = rng.randrange(nodes)
     pause_start = rng.randint(60, 200)
     pause_end = pause_start + rng.randint(100, 250)
-    return {"cut_node": cut, "partition_start": start,
+    return {"cut_node": cut, "partition_nodes": partition_nodes,
+            "nodes": nodes, "quorum": quorum,
+            "partition_start": start,
             "partition_heal": heal, "crash_node": victim,
             "crash_at": crash_at, "restart_at": restart_at,
             "clock_skews": clock_skews, "synced_skews": synced_skews,
@@ -154,7 +186,8 @@ class Payment:
         return self.at_ms + PAYMENT_TTL_MS
 
 
-def generate_workload(seed: int, payments: int) -> list[Payment]:
+def generate_workload(seed: int, payments: int,
+                      nodes: int = 3) -> list[Payment]:
     """The workload for a seed, from its own RNG stream.
 
     Generated once and then treated as data: removing payments from the
@@ -162,6 +195,7 @@ def generate_workload(seed: int, payments: int) -> list[Payment]:
     """
     if payments < 0:
         raise ValueError("payments must be >= 0")
+    quorum_size(nodes)  # validates nodes >= 1
     rng = Engine(seed).rng_for("workload")
     workload = []
     for i in range(payments):
@@ -171,7 +205,7 @@ def generate_workload(seed: int, payments: int) -> list[Payment]:
             sender=sender,
             receiver=receiver,
             amount=rng.choice([100, 200, 300, 400, 500, 700]),
-            node_id=rng.randrange(3),
+            node_id=rng.randrange(nodes),
             at_ms=rng.randint(0, 400),
         ))
     return workload
@@ -188,11 +222,13 @@ class ReadRequest:
     at_ms: int
 
 
-def generate_reads(seed: int, count: int) -> list[ReadRequest]:
+def generate_reads(seed: int, count: int,
+                   nodes: int = 3) -> list[ReadRequest]:
     """Seed-driven balance reads interleaved with the payments, from
     their own RNG stream so they never shift payment/fault decisions."""
     if count < 0:
         raise ValueError("read count must be >= 0")
+    quorum_size(nodes)  # validates nodes >= 1
     rng = Engine(seed).rng_for("reads")
     reads = []
     for _ in range(count):
@@ -200,7 +236,7 @@ def generate_reads(seed: int, count: int) -> list[ReadRequest]:
         reads.append(ReadRequest(
             client=account,
             account=account,
-            node_id=rng.randrange(3),
+            node_id=rng.randrange(nodes),
             at_ms=rng.randint(0, 700),
         ))
     return reads
@@ -317,11 +353,15 @@ class Cluster:
     def __init__(self, seed: int, mode: str, payments: int = 40,
                  workload: list[Payment] | None = None,
                  faults: dict | None = None,
-                 reads: list[ReadRequest] | None = None) -> None:
+                 reads: list[ReadRequest] | None = None,
+                 nodes: int = 3) -> None:
         if mode not in ("buggy", "fixed"):
             raise ValueError(f"mode must be 'buggy' or 'fixed', got {mode!r}")
         if payments < 0:
             raise ValueError("payments must be >= 0")
+        # Same parameter name as the SDK's Machine(nodes=...).
+        self.node_count = nodes
+        self.quorum = quorum_size(nodes)  # validates nodes >= 1
         self.mode = mode
         self.fixed = mode == "fixed"
         self.engine = Engine(seed)
@@ -330,12 +370,33 @@ class Cluster:
                                   "expiry_rejected": 0})
         # Fault timeline: seed-derived, with optional overrides so tests
         # can aim one fault at a time (targeted scenarios).
-        self.faults = {**fault_schedule(seed), **(faults or {})}
+        self.faults = {**fault_schedule(seed, nodes), **(faults or {})}
+        if faults and "cut_node" in faults \
+                and "partition_nodes" not in faults:
+            # Targeted tests written for 3 nodes override cut_node
+            # alone; honour it as the whole minority side.
+            self.faults["partition_nodes"] = [faults["cut_node"]]
+        # Skew lists from an override may be shorter than the cluster;
+        # pad with 0 (no skew) rather than crash. Exact-length lists
+        # (the seed-derived default) pass through unchanged.
+        for key in ("clock_skews", "synced_skews"):
+            skews = list(self.faults[key])[:nodes]
+            self.faults[key] = skews + [0] * (nodes - len(skews))
+        for key in ("crash_node", "pause_node", "corruption_node"):
+            if not 0 <= self.faults[key] < nodes:
+                raise ValueError(
+                    f"fault {key}={self.faults[key]} out of range "
+                    f"0..{nodes - 1}")
+        for node_id in self.faults["partition_nodes"]:
+            if not 0 <= node_id < nodes:
+                raise ValueError(
+                    f"partition node {node_id} out of range "
+                    f"0..{nodes - 1}")
         self.nodes = [
             Node(i, {name: START_BALANCE for name in ACCOUNTS},
                  clock_skew_ms=self.faults["clock_skews"][i],
                  synced_skew_ms=self.faults["synced_skews"][i])
-            for i in range(3)
+            for i in range(nodes)
         ]
         self.partition: set[int] | None = None  # nodes cut off from the rest
         self._seq = 0
@@ -347,12 +408,12 @@ class Cluster:
         # An explicit workload (e.g. a shrunk subset) is replayed as-is;
         # otherwise the seed's standard workload is generated.
         self.workload = (list(workload) if workload is not None
-                         else generate_workload(seed, payments))
+                         else generate_workload(seed, payments, nodes=nodes))
         for p in self.workload:
-            if not 0 <= p.node_id < 3:
+            if not 0 <= p.node_id < nodes:
                 raise ValueError(
                     f"payment {p.payment_id}: node_id {p.node_id} "
-                    f"out of range 0..2")
+                    f"out of range 0..{nodes - 1}")
         # Client-visible history: every payment request and balance
         # read, with invoke/response times and what the client was
         # told. Checked in verdict() by history.check_history.
@@ -365,7 +426,13 @@ class Cluster:
         # measurement and hides the other faults.
         self.reads = (list(reads) if reads is not None
                       else generate_reads(
-                          seed, max(4, len(self.workload) // 10)))
+                          seed, max(4, len(self.workload) // 10),
+                          nodes=nodes))
+        for r in self.reads:
+            if not 0 <= r.node_id < nodes:
+                raise ValueError(
+                    f"read of {r.account}: node_id {r.node_id} "
+                    f"out of range 0..{nodes - 1}")
         self._build_workload()
         self._build_reads()
         self._build_faults()
@@ -450,11 +517,11 @@ class Cluster:
             return f"node {request.node_id} is down, read lost"
         if self.fixed:
             peers = self.reachable(node.node_id)
-            if len(peers) < 2:
+            if len(peers) < self.quorum:
                 self.features.add("read-rejected")
                 hist.status = "rejected"
-                hist.detail = f"no quorum ({len(peers)}/3 reachable)"
-                return (f"no quorum ({len(peers)}/3 reachable), "
+                hist.detail = f"no quorum ({len(peers)}/{self.node_count} reachable)"
+                return (f"no quorum ({len(peers)}/{self.node_count} reachable), "
                         f"read rejected safely")
             # Quorum read: catch the quorum up first (same WAL exchange
             # as the payment path), then answer. Any two quorums
@@ -463,7 +530,7 @@ class Cluster:
             self._quorum_catch_up(peers)
             self.features.add("quorum-read")
             serving = peers[0]
-            hist.detail = f"quorum read {len(peers)}/3"
+            hist.detail = f"quorum read {len(peers)}/{self.node_count}"
         else:
             # Buggy read: whichever replica the client happened to ask,
             # however stale it is.
@@ -509,11 +576,17 @@ class Cluster:
         self.engine.schedule(
             0, "clock skew offsets",
             lambda: self._announce_skew(skews, sched["synced_skews"]))
-        self.engine.schedule(sched["partition_start"],
-                             f"PARTITION node {cut} cut off",
-                             lambda: self._set_partition({cut}))
-        self.engine.schedule(sched["partition_heal"], "partition HEALS",
-                             lambda: self._set_partition(None))
+        minority = set(sched["partition_nodes"])
+        if minority:
+            label = (f"PARTITION node {cut} cut off"
+                     if len(minority) == 1 else
+                     f"PARTITION nodes {sorted(minority)} cut off "
+                     f"(minority {len(minority)}/{self.node_count})")
+            self.engine.schedule(sched["partition_start"], label,
+                                 lambda: self._set_partition(minority))
+            self.engine.schedule(sched["partition_heal"],
+                                 "partition HEALS",
+                                 lambda: self._set_partition(None))
         pause_node = sched["pause_node"]
         self.engine.schedule(
             sched["pause_start"],
@@ -734,12 +807,13 @@ class Cluster:
     def _receive_fixed(self, pid, sender, receiver, amount, node,
                        deadline_ms: int, hist: PaymentHistory) -> str:
         peers = self.reachable(node.node_id)
-        if len(peers) < 2:
+        if len(peers) < self.quorum:
             self.features.add("quorum-reject")
             self.rejected += 1
             self._answer(hist, "rejected",
-                         detail=f"no quorum ({len(peers)}/3 reachable)")
-            return f"no quorum ({len(peers)}/3 reachable), rejected safely"
+                         detail=f"no quorum ({len(peers)}/{self.node_count} reachable)")
+            return (f"no quorum ({len(peers)}/{self.node_count} reachable), "
+                    f"rejected safely")
         if pid in self.committed:
             self.features.add("duplicate-ignored")
             self._answer(hist, "duplicate-ignored",
@@ -800,8 +874,9 @@ class Cluster:
         # Ack only now: quorum committed, seq assigned, entry durable
         # on the quorum's WALs. That is what ack honesty means.
         self._answer(hist, "committed", seq=entry.seq,
-                     detail=f"quorum {len(peers)}/3")
-        return f"committed with quorum {len(peers)}/3 (seq {entry.seq})"
+                     detail=f"quorum {len(peers)}/{self.node_count}")
+        return (f"committed with quorum {len(peers)}/"
+                f"{self.node_count} (seq {entry.seq})")
 
     def _receive_buggy(self, pid, sender, receiver, amount, node,
                        deadline_ms: int, hist: PaymentHistory) -> str:
@@ -977,7 +1052,7 @@ class Cluster:
         snapshots = {tuple(n.balances.values()) for n in self.nodes}
         if len(snapshots) > 1:
             self.features.add("replica-divergence")
-        if len(snapshots) == 3:
+        if len(snapshots) >= 3:
             self.features.add("divergence-3way")
         for node in self.nodes:
             if any(b < 0 for b in node.balances.values()):
@@ -1040,6 +1115,8 @@ class Cluster:
         return {
             "mode": self.mode,
             "seed": self.engine.seed,
+            "nodes": self.node_count,
+            "quorum": self.quorum,
             "ok": not problems,
             "problems": problems,
             "history_problems": history_problems,
@@ -1054,6 +1131,7 @@ class Cluster:
             "stats": self.engine.stats,
             "features": sorted(self.features),
             "faults": {
+                "partition_nodes": self.faults["partition_nodes"],
                 "clock_skews": self.faults["clock_skews"],
                 "pause_node": self.faults["pause_node"],
                 "pause_window": [self.faults["pause_start"],
