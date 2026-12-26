@@ -9,6 +9,23 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **Workload profiles** (`--profile` on run/replay/search/compare/
+  shrink/hunt/breakdown; `Cluster(profile=...)`,
+  `generate_workload(..., profile=...)`): `uniform` (default,
+  bit-identical to pre-profile runs -- same trace hashes, same
+  430/500), `bursty` (bursts of 8 payments within ~5ms),
+  `hot-account` (~80% of payments touch one draining account),
+  `chain` (A->B->C->... dependent payments of 3000-5000), `whale`
+  (~15% payments of 6000-12000 among small ones). New profiles draw
+  each payment from its own seeded stream, so payment i is
+  independent of the total count; shrink/hunt/breakdown/parallel all
+  carry the profile, and the HTML report shows it. Measured 500
+  seeds per profile: fixed 0/500 under every shape; buggy uniform
+  430, bursty 434, hot-account 466, chain 441, whale 434 (of 500).
+  Negative-balance seeds in buggy mode: uniform 0/2000, bursty
+  0/500, hot-account 346/500, chain 62/500, whale 125/500.
+  `test_profiles.py` adds 17 tests (suite now 142).
+
 - **Standalone HTML report** (`report.py`, `run --html PATH`,
   `shrink --html PATH`): one self-contained file per run -- verdict
   with seed/mode/nodes/payments/trace hash, problems grouped by

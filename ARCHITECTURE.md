@@ -89,7 +89,27 @@ list of payments (sender, receiver, amount, target node, issue time,
 expiry deadline). Clients also issue balance reads interleaved with
 payments (4 reads per 40 payments by default). Every replica keeps a
 write-ahead log (WAL) of applied entries; each entry carries a checksum
-over its fields. Replicas run anti-entropy gossip every 100 virtual ms —
+over its fields.
+
+The workload shape is a profile (`cluster.PROFILES`, `--profile` on the
+CLI): `uniform` (the original amounts/times, drawn from the single
+`"workload"` stream so every pre-profile seed is bit-identical),
+`bursty` (bursts of 8 payments within ~5 ms), `hot-account` (~80% of
+payments touch one seed-chosen account that drains — large sends,
+small receives), `chain` (A->B->C->... links of 3000–5000 every 10 ms,
+each depending on the previous), and `whale` (~15% payments of
+6000–12000, near or over the starting balance, among small ones). The
+new profiles draw each payment from its own labelled stream
+(`workload:<profile>:pay-<i>`), so payment *i* does not depend on how
+many payments follow it. Client reads stay uniform under every
+profile — the profile shapes payments only, which keeps profile
+comparisons attributable to the payment shape. A long chain issues
+payments past the standard window (10 ms per link), so the final sync
+waits for the last issue time; for standard workloads that term never
+binds and existing runs are unchanged. Measured (500 seeds each):
+fixed 0/500 under every profile; buggy 430–466/500, with
+negative-balance seeds going from 0/2000 under `uniform` to 346/500
+under `hot-account` (RESULTS.md). Replicas run anti-entropy gossip every 100 virtual ms —
 reachable replicas exchange missing WAL entries (checksum-valid ones
 only) — plus a final sync after all fault windows close.
 
@@ -210,7 +230,12 @@ cluster runs, exactly like the blind baseline, so comparisons are
 apples-to-apples — with the honest caveat, stated in the README, that the
 hunt searches a wider input space (mutated workloads), which is the
 point of coverage guidance. Everything is deterministic given the hunt
-seed.
+seed. The workload profile is a hunt-level choice, not a mutation
+dimension: genomes carry the profile their seed workload was generated
+under, mutations reshape payments within it, and `hunt --profile whale`
+therefore hunts whale-shaped workloads (blind comparison included).
+Comparing profiles means one hunt per profile, so every failure a hunt
+reports is attributable to the shape the user asked about.
 
 Measured (budget 200, buggy): hunt 175 failures at 47/60 features vs
 blind 182 failures at 44/60. The hunt wins coverage, not failure count —
