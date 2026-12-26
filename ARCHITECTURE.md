@@ -1,0 +1,364 @@
+# Architecture
+
+How Software Time Machine works, why it is built this way, and where its
+honest limits are. For measured results see the README; this document is
+about mechanism.
+
+## The idea in one paragraph
+
+A deterministic simulation test (DST) runs a system inside a fake world
+where every source of nondeterminism — time, event ordering, network
+delay, message loss, crashes — is decided by one seed. A run is therefore
+a pure function of `(seed, workload)`: run it again and you get the
+identical event trace, bit for bit. That turns the hardest part of
+distributed-systems debugging — reproducing a rare ordering bug — into
+"give me the seed".
+
+This project has two systems under test:
+
+1. A built-in **3-node replicated payment ledger** (`cluster.py`) with a
+   deliberately `buggy` implementation and a `fixed` one, so the machine
+   can be measured: how often does it catch the buggy one, and does it
+   ever false-alarm on the fixed one?
+2. **Your own Python service** via the SDK (`sdk.py`), run as N replicas
+   under the same fault model.
+
+Both sit on the same deterministic engine (`engine.py`).
+
+## Determinism
+
+### Seeded streams, not one shared RNG
+
+There is no single global random stream. Every random decision draws
+from its own `random.Random` derived from `(seed, label)`:
+
+```python
+def derive_seed(seed, label):
+    digest = hashlib.sha256(f"{seed}:{label}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
+```
+
+Labels in use include `"workload"` (the generated payments), `"faults"`
+(the partition/crash/pause/skew timeline), `"reads"`, `"corruption"`,
+and one stream **per payment**: `payment:<payment_id>` for its
+duplicate-delivery and replication-drop decisions, and
+`payment:<payment_id>:transit` for its network transit time. The hunt
+has its own stream (`derive_seed(hunt_seed, "hunt")`), and SDK services
+get `ctx.rng(label)` streams keyed by `(seed, node, label)`.
+
+### Hash-derived event ordering
+
+Virtual time is an integer millisecond clock advanced by a priority
+queue. Events scheduled for the same virtual instant need a tie-break;
+that tie-break is a hash of the event's identity —
+`derive_seed(seed, f"event:{at}:{name}:{occurrence}")` — **not** a
+counter of how many events were scheduled before it.
+
+### Compositional determinism (why shrinking works)
+
+These two choices make determinism *compositional*: removing one payment
+from a workload cannot change any other payment's fault decisions, its
+transit time, or its position among same-time events, because none of
+those ever depended on the removed payment. The fault timeline likewise
+depends only on the seed, never on workload size.
+
+This is the load-bearing property for the trace shrinker: it can replay
+arbitrary subsets of a failing workload and the remaining payments behave
+exactly as they did in the original run. With one shared RNG stream,
+removing payment #3 would reshuffle every later decision and the
+"shrunk" case would be a different world, not a smaller version of the
+same bug.
+
+### Trace and trace hash
+
+Every event appends one line to the trace
+(`t=<ms>  <event name>  <what happened>`). The trace hash is the first 16
+hex chars of the SHA-256 of the joined trace. Same seed + same workload
+must produce the same hash; tests assert this, the `replay` CLI command
+runs a seed twice and compares, and SDK `search(...).replay()` does the
+same. If a change alters any run's behaviour, its trace hash changes —
+which is also how optimizations here are proven behaviour-preserving
+(see Performance).
+
+## The ledger under test
+
+Three replicas, five accounts starting at 10,000 each. A workload is a
+list of payments (sender, receiver, amount, target node, issue time,
+expiry deadline). Clients also issue balance reads interleaved with
+payments (4 reads per 40 payments by default). Every replica keeps a
+write-ahead log (WAL) of applied entries; each entry carries a checksum
+over its fields. Replicas run anti-entropy gossip every 100 virtual ms —
+reachable replicas exchange missing WAL entries (checksum-valid ones
+only) — plus a final sync after all fault windows close.
+
+### Buggy vs fixed
+
+| Aspect | `buggy` | `fixed` |
+|---|---|---|
+| Accept rule | Any single node accepts alone | Quorum: 2 of 3 nodes reachable |
+| Balance check | Check now, debit 0–30 ms later | Atomic check-and-debit at commit |
+| Idempotency | None; a duplicated delivery debits again | Payment id is the idempotency key; duplicates ignored |
+| Replication | Best-effort, 25% of replication messages dropped | Applied to the reachable quorum at commit; gossip + catch-up repair the rest |
+| Clock / expiry | Trusts its own clock (raw skew up to ±200 ms) | Synced clocks (residual ≤ ±20 ms) + quorum time-interval expiry (below) |
+| WAL on restart | Replayed unchecked | Checksum verified; corrupted entries quarantined and recovered from peers |
+| Balance reads | Single, possibly stale, replica | Quorum read with WAL catch-up before answering |
+
+The buggy mode is not a strawman of one bug; it is the compound of the
+classic mistakes, so each fault below has something real to break.
+
+## Fault model
+
+All fault windows are drawn from the seed's `"faults"` stream
+(`fault_schedule(seed)` is a pure function of the seed, which the hunt
+uses to aim mutations at the windows). One of each fault per run, healed
+well before the final sync, so a correct system can always converge.
+
+| Fault | How it is injected | What it breaks in `buggy` | Why `fixed` survives |
+|---|---|---|---|
+| Network delay | Each payment's transit is seed-chosen: 95% arrive in 0–100 ms, a 5% slow tail takes 100–320 ms; replication 0–40 ms | Check-then-debit race: two payments both pass the balance check before either debits | Atomic check-and-debit; delay only reorders commits |
+| Message drop | 25% of buggy replication messages dropped (SDK: 5% of deliveries) | Replicas permanently diverge until gossip; stale reads inside the window | Quorum apply + gossip/catch-up; a drop delays repair, never loses a commit |
+| Duplicate delivery | ~1% of payments delivered twice (client retry shape); SDK 5% | Double debit — no idempotency key | Payment id checked against the applied set; second delivery is a no-op |
+| Network partition | One node cut off from t=50–150 ms until t=300–450 ms, then heals | Both sides accept payments against the same balance (double-spend); isolated node acks commits the majority never saw | Minority side has no quorum and rejects safely; majority keeps committing |
+| Crash / restart | One node crashes at t=80–250 ms, restarts 50–150 ms later, recovers by replaying its WAL | Payments to the down node are lost after being approved locally; debit queued before the crash never lands | Committed = on a quorum's WALs; restart replays checksummed WAL and catches up from peers |
+| Clock skew + expiry | Raw node clocks off by up to ±200 ms. Payments expire 220 ms after issue; the transit slow tail crosses that, so some genuinely arrive expired | Node with a slow clock accepts expired payments; fast clock rejects valid ones | Synced clocks (≤ ±20 ms residual) and interval expiry: commit only when even the latest possible true time is before the deadline; uncertain cases reject |
+| Long pause | One node freezes 100–250 ms (GC-pause shape); client, debit, and replication messages queue and burst out 1 ms apart on wake | Stale approvals debit in a burst against a balance that moved on — overdraft | Quorum + idempotency: queued work is revalidated at commit; duplicates in the burst are no-ops |
+| Disk corruption | In ~1/5 of seeds, one WAL entry's amount is flipped (+500) on the crash victim's disk just before it crashes; checksum left stale | Restart replays the corrupted amount unchecked; replica diverges with invented money | Checksum mismatch detected on restart; entry quarantined, true entry recovered from peers |
+
+SDK runs use the same shapes (delay 1–30 ms, drop 5%, duplicate 5%,
+partition, pause, crash/restart) with windows derived from the seed;
+each can be switched off via `Faults(...)`.
+
+## Invariants
+
+Checked at the end of every ledger run (`Cluster.verdict()`); any
+violation makes `ok=False` and names the exact node/payment involved.
+
+**Ledger invariants**
+
+1. No balance is ever negative on any replica.
+2. Money is conserved: each replica's balances sum to the starting total.
+3. No payment is applied more than once by any replica.
+4. No WAL entry with a bad checksum is left undetected.
+5. No expired payment is committed (true time past its deadline).
+6. Convergence: after heal + gossip + final sync, all replicas hold
+   identical balances.
+
+**Client-history invariants** (`history.py`)
+
+Every payment request and balance read is recorded as the client saw it:
+invoke time, response (committed / rejected / lost / duplicate-ignored,
+with commit seq), response time; reads record the balance shown, the
+serving node's applied-seq watermark, and the set of payments reflected.
+Five properties are checked:
+
+1. **Read-your-writes** — after a client is acked "committed", its next
+   read of the sender account reflects that payment.
+2. **Monotonic reads** — a later read never goes back in time relative
+   to an earlier completed read (watermark and seen-set never regress).
+3. **No phantom commits** — acked committed ⇔ in the final committed
+   set exactly once; acked rejected/lost never appears there (a rejected
+   *retry* of a payment that committed via another request is fine).
+4. **Ack honesty** — a committed ack carries the commit seq assigned
+   before it was sent; rejected/lost acks carry no seq; no response
+   before its invoke.
+5. **Read consistency** — the balance shown equals the balance implied
+   by the state the serving node claimed to reflect, and the watermark
+   covers every reflected commit.
+
+This is linearizability-*style* checking of those real-time properties,
+not a full linearizability proof over all histories — stated plainly
+because the difference matters. It is also where most buggy failures now
+come from: acking on one node and reading from any single replica breaks
+read-your-writes in 387/500 seeds even with gossip repairing replicas
+every 100 ms, because the partition/pause/crash windows are enough.
+
+## Coverage features and the hunt
+
+Every run reports which of **55 coverage features** it exercised
+(`cluster.FEATURES`): partition overlap shapes, quorum sizes and rejects,
+duplicate delivered vs ignored, crash-during-partition, restart-empty,
+replica divergence (including 3-way), negative balance, double-apply,
+convergence failure, the B3 fault features (expired-accepted-skew,
+pause-queueing, checksum detection, corruption replayed/recovered), and
+the history features (stale read, history violation, gossip repair).
+Transient states count: divergence is observed after every event, because
+replicas may disagree mid-run and still converge.
+
+The hunt (`hunt.py`) is coverage-guided search over **genomes**
+`(seed, workload)`. Mutating the seed integer alone cannot work — a seed
+is hashed into its world, so seed+1 is an unrelated world with no
+locality to climb. The workload is the structured part a fuzzer can
+shape. Nine mutation operators aim payments at the genome's own fault
+timeline (read via `fault_schedule(seed)`):
+
+- retime payments into the partition window / onto the cut-off node
+- retime payments into the crash window / onto the crash victim
+- client-retry duplicate of an existing payment
+- same-sender burst of large payments via different nodes (double-spend shape)
+- raise amounts
+- push all payments after the restart (empty-WAL restart corner)
+- same workload, new fault seed
+- splice two corpus workloads
+- add a fresh payment inside the partition, on the cut-off node
+
+Corpus admission: a genome is kept if it discovered new coverage, found a
+new *kind* of failure, or (sampled at 25%) failed at all. Parents are
+chosen weighted by new features found and failure. Budget is counted in
+cluster runs, exactly like the blind baseline, so comparisons are
+apples-to-apples — with the honest caveat, stated in the README, that the
+hunt searches a wider input space (mutated workloads), which is the
+point of coverage guidance. Everything is deterministic given the hunt
+seed.
+
+Measured (budget 200, buggy): hunt 175 failures at 47/55 features vs
+blind 182 failures at 44/55. The hunt wins coverage, not failure count —
+history violations make even blind search fail ~90% of seeds, near the
+ceiling, so coverage is the discriminating metric. In fixed mode the
+hunt found 0 failures in 200 runs at 35/55 coverage: it is also a
+false-alarm check on the fixed implementation.
+
+## Trace shrinker
+
+`shrink.py` is delta debugging over the workload: try removing chunks of
+payments (granularity doubling when no chunk removal works), keep a
+removal only while the run still breaks a rule, then a final greedy
+single-removal pass. The result is **1-minimal**: removing any one
+remaining payment makes the failure disappear. Example: seed 2 shrinks
+40 payments → 3, and the remaining trace names the exact broken promise
+(a read-your-writes violation). It relies entirely on compositional
+determinism above; reads and the fault timeline are seed-derived and
+unchanged by shrinking, so the shrunk case is the same world with fewer
+payments in it.
+
+## SDK model
+
+`sdk.py` runs a user service class as N replicas on the same engine.
+
+- **Handlers** are plain methods receiving `ctx` first. `ctx.now()` is
+  virtual time; `ctx.rng(label)` is a seeded stream; `ctx.request_id` is
+  the client operation's idempotency key (`None` for replica messages
+  and timers); `ctx.send(node, method, *args)` is async messaging under
+  the fault model; `ctx.after(delay_ms, method, *args)` arms a local
+  timer (gossip loops), with an optional `on_start(ctx)` hook at t=0.
+- **Disk** is a snapshot taken after every successful handler. On
+  restart a fresh instance is created and the snapshot restored. Default
+  snapshot is a deep copy of `__dict__`; implementing
+  `snapshot()`/`restore(state)` controls exactly what survives a crash
+  (e.g. exclude volatile caches). State mutated outside a handler, or
+  held in globals/class attributes, is *not* on disk — that is the
+  model, and it catches real bugs of the "forgot to persist" kind.
+- **Invariants** are `fn(replicas, history) -> problem | None`, checked
+  at end of run against final replica objects plus the client-visible
+  history (op id, client, method, args, node, invoke/response times,
+  status ok/lost/error, result). Temporal properties (no stale reads)
+  are checked against the history; state properties against replicas.
+- **`search(...)`** runs seeds until the first failure and returns it
+  with a `replay()` that must reproduce the identical trace hash.
+
+### The `ctx.query` abstraction and its limits
+
+`ctx.query(node, method, *args)` is synchronous RPC: it calls the peer's
+handler immediately (in virtual time) or raises `NodeUnavailable` if the
+peer is down, paused, partitioned away, or the message is dropped. This
+is how the example KV store implements quorum write/read + read repair.
+
+Be clear about what this abstracts away: a real RPC has latency during
+which the caller is blocked and the world moves on; `query` has zero
+virtual latency and no interleaving. It models *reachability and
+failure*, not *timing*. A service that is correct under `query` could
+still have a race that only appears when a quorum read takes 20 ms while
+a write lands in between. For timing-sensitive logic, use `ctx.send`
+with explicit reply handlers, which goes through the full
+delay/drop/duplicate model. This is the SDK's sharpest known fidelity
+limit.
+
+## Performance design
+
+A run is small (40 payments, ~100 events), so the design goal is many
+seeds per second with zero behavioural drift:
+
+- **Checksum memoization.** Profiling showed anti-entropy gossip
+  recomputing every WAL entry's SHA-256 checksum on every round (1.28M
+  calls per 400 runs). The verdict is now memoized keyed by the
+  checksummed fields themselves, so disk corruption (which changes a
+  field) still invalidates it. Sequential throughput went from ~29 to
+  ~45 seeds/sec (buggy) and ~41 to ~61 (fixed), with verdicts, features,
+  and trace hashes bit-identical over 200 seeds per mode — the trace
+  hash is the regression oracle.
+- **Parallel seed evaluation** (`parallel.py`). Seeds are independent
+  worlds, so ranges are chunked across worker processes (fork) with
+  **deterministic aggregation**: counts and first-failing-seed are
+  identical for any worker count, proven by tests, because aggregation
+  is over per-seed summaries combined order-independently (sums and
+  min). Small ranges and `workers=1` fall back to sequential. On the
+  shared 4-vCPU build VM, measured speedup is 1.0×–1.6× (pool startup
+  included); the code adds no synchronization, so dedicated cores should
+  scale closer to linear — an expectation, not a measurement, and the
+  README says so.
+
+## Design decisions
+
+- **Quorum (2 of 3) as the fixed accept rule.** The smallest rule that
+  makes partition double-spend impossible: any two quorums intersect, so
+  a committed payment is always visible to the next quorum. It also
+  gives the minority side a clean behaviour — reject safely — instead of
+  acking and hoping.
+- **TrueTime-style interval expiry.** No single clock is trusted. Fixed
+  mode syncs clocks to a ±20 ms residual bound and commits only when the
+  quorum's time interval proves the deadline has not passed; uncertainty
+  rejects. Safety never depends on a clock being right, only on the
+  bound holding — the same shape as Spanner's commit-wait, at toy scale.
+- **Anti-entropy gossip every 100 ms.** Without it, one dropped
+  replication message makes a buggy replica stale forever, which no real
+  eventually-consistent system does, and every history check saturates.
+  With it, staleness is a *window* (partition, pause, crash) — which is
+  both realistic and the interesting case for the history checker.
+- **Per-entry WAL checksums.** Corruption must be *detectable by anyone
+  who checks and invisible to anyone who doesn't* — that asymmetry is
+  the bug/fix pair. The checksum covers the entry's fields; the corrupt
+  amount (+500) leaves it stale.
+- **Flat module layout.** Top-level modules in the repo root, listed in
+  `pyproject.toml` as `py-modules`. `python3 cli.py`, the examples, and
+  unittest discovery work from a clone with no install; `pip install .`
+  adds the `time-machine` console script. Zero runtime dependencies.
+- **Measured claims only.** Every number in the README is reproducible
+  by a command next to it, including the unflattering ones (hunt losing
+  on failure count, parallel speedup on shared CPUs).
+
+## Honest limitations vs hypervisor DST
+
+Antithesis-style DST runs *unmodified production binaries* inside a
+deterministic hypervisor: it controls thread scheduling, system calls,
+disk, and network at the instruction level, and can explore interleavings
+inside a single process. This project does none of that:
+
+- **Simulation, not virtualization.** The ledger and SDK services are
+  Python models written against this API. The service must use `ctx`
+  for time, randomness, and messaging; a stray `time.time()` or global
+  `random` call silently breaks determinism (see CONTRIBUTING.md).
+- **No intra-process concurrency.** Handlers run to completion; there
+  are no threads, locks, or preemption points inside a handler. Races
+  *within* a handler are out of scope; races *between* messages are the
+  whole point.
+- **`ctx.query` has zero latency** (above). Real quorum protocols have
+  timing races this abstraction cannot express.
+- **One fault of each kind per run**, in seed-chosen windows, always
+  healed before the end. Compound disasters (partition + corruption +
+  crash on the same node at the same moment, permanent node loss,
+  Byzantine behaviour) are not modelled; convergence is always
+  achievable, so the checker can demand it.
+- **The fixed ledger is a teaching implementation**, not a consensus
+  protocol: quorum apply is atomic in virtual time, there is no leader
+  election, log matching, or membership change. It demonstrates why the
+  buggy shape fails and what property fixes it; it is not Raft.
+- **History checking is property-based**, not full linearizability
+  (above).
+- **Coverage is hand-defined features**, not code coverage. A feature
+  nobody wrote down is a corner the hunt cannot aim at.
+
+What it does have, in common with the real thing: one seed reproduces
+any failure exactly, faults are injected systematically rather than
+hoped for, invariants are checked on every run including what the
+client saw, and search is guided by coverage with shrinking to a
+minimal case. That loop — find, replay, shrink, fix, re-run 500 seeds —
+is the actual DST workflow, at a scale one person can read end to end.
