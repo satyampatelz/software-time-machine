@@ -10,6 +10,7 @@ Examples:
   python3 cli.py bench   --seeds 100
   python3 cli.py shrink --mode buggy --seed 0 --payments 40
   python3 cli.py hunt   --mode buggy --budget 200 --compare
+  python3 cli.py breakdown --mode buggy --seeds 2000 --workers 4
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from cluster import FEATURES, Cluster
 from history import format_history
 from hunt import blind_search, hunt
 from parallel import bench, compare_modes, evaluate_seeds
+from results import breakdown, format_breakdown
 from shrink import shrink
 
 
@@ -205,6 +207,13 @@ def cmd_hunt(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_breakdown(args: argparse.Namespace) -> int:
+    result = breakdown(args.seeds, mode=args.mode,
+                       payments=args.payments, workers=args.workers)
+    print(format_breakdown(result))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Software Time Machine")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -268,6 +277,15 @@ def main() -> int:
                    help="comma list, e.g. 1,2,4 "
                         "(default: 1,2,4,... up to CPU count)")
     p.set_defaults(fn=cmd_bench)
+
+    p = sub.add_parser("breakdown",
+                       help="failure-kind breakdown over many seeds")
+    common(p)
+    p.add_argument("--seeds", type=_non_negative_int, default=500)
+    p.add_argument("--workers", type=_positive_int, default=None,
+                   help="parallel workers (default: CPU count; "
+                        "results identical for any worker count)")
+    p.set_defaults(fn=cmd_breakdown)
 
     args = parser.parse_args()
     if args.command == "bench" and args.workers:
