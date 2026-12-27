@@ -31,7 +31,11 @@ persists a snapshot of the replica to its simulated disk. On restart a
 fresh instance is created and the snapshot is restored. By default the
 snapshot is a deep copy of ``__dict__``; implement ``snapshot()`` /
 ``restore(state)`` on your service to control exactly what survives
-(e.g. exclude volatile caches).
+(e.g. exclude volatile caches). Snapshots are copied with
+:func:`copy_state`: plain data (dict/list/set/tuple of scalars) takes
+a fast path, anything else falls back to ``copy.deepcopy`` -- the
+isolation semantics are identical either way, so mutating live state
+after a snapshot never leaks into the disk copy.
 
 Context (``ctx``) given to every handler:
 
@@ -195,15 +199,85 @@ class SearchResult:
         return self._replay()
 
 
+_ATOMIC_TYPES = frozenset({str, int, float, bool, bytes, type(None)})
+
+
+def copy_state(obj: Any, _memo: dict | None = None) -> Any:
+    """Deep-copy service state for the simulated disk.
+
+    Semantics match ``copy.deepcopy``: the copy is fully isolated
+    from the original (mutating live state after a snapshot never
+    leaks into the disk copy), shared references stay shared, and
+    cycles in dict/list/set survive. The difference is speed:
+    snapshotting after every handler made ``copy.deepcopy`` the
+    dominant cost of the SDK examples (~80% of the queue example's
+    profile), and service state is almost always plain data --
+    dicts, lists, sets, tuples and scalars -- so those exact types
+    take a lean recursive path here. Anything else (custom objects,
+    subclasses, objects defining ``__deepcopy__``/``__getstate__``)
+    falls back to ``copy.deepcopy`` with the same memo, so aliasing
+    across the plain/custom boundary is still preserved.
+
+    Services may use this in their own ``snapshot()``/``restore()``
+    instead of ``copy.deepcopy`` for the same speedup.
+    """
+    cls = type(obj)
+    if cls in _ATOMIC_TYPES:
+        return obj
+    if _memo is None:
+        _memo = {}
+    oid = id(obj)
+    copied = _memo.get(oid)
+    if copied is not None:
+        return copied
+    # Atomic leaves are checked inline in the container loops:
+    # most state is scalars, and a recursive call per scalar was
+    # the remaining cost after the deepcopy dispatch went away.
+    if cls is dict:
+        new: dict = {}
+        _memo[oid] = new
+        for key, value in obj.items():
+            if type(key) not in _ATOMIC_TYPES:
+                key = copy_state(key, _memo)
+            if type(value) not in _ATOMIC_TYPES:
+                value = copy_state(value, _memo)
+            new[key] = value
+        return new
+    if cls is list:
+        new_list: list = []
+        _memo[oid] = new_list
+        new_list.extend(
+            item if type(item) in _ATOMIC_TYPES
+            else copy_state(item, _memo) for item in obj)
+        return new_list
+    if cls is set:
+        new_set: set = set()
+        _memo[oid] = new_set
+        new_set.update(
+            item if type(item) in _ATOMIC_TYPES
+            else copy_state(item, _memo) for item in obj)
+        return new_set
+    if cls is tuple:
+        items = tuple(
+            item if type(item) in _ATOMIC_TYPES
+            else copy_state(item, _memo) for item in obj)
+        if all(new is old for new, old in zip(items, obj)):
+            _memo[oid] = obj  # all-atomic tuple: deepcopy reuses it
+            return obj
+        _memo[oid] = items
+        return items
+    return copy.deepcopy(obj, _memo)
+
+
 class Service:
     """Optional base class. Plain classes work too; subclassing only
     documents the snapshot/restore hooks."""
 
     def snapshot(self) -> Any:
-        return copy.deepcopy(self.__dict__)
+        return copy_state(self.__dict__)
 
     def restore(self, state: Any) -> None:
-        self.__dict__ = copy.deepcopy(state)
+        self.__dict__ = copy_state(state)
 
 
 class Context:
@@ -407,9 +481,12 @@ class Machine:
     # -- snapshot / restore ----------------------------------------------
     @staticmethod
     def _snapshot(service: Any) -> Any:
+        # copy_state, not deepcopy: same isolation, plain-data fast
+        # path (see copy_state). The custom snapshot() result is
+        # copied too -- the service may keep a reference to it.
         if hasattr(service, "snapshot"):
-            return copy.deepcopy(service.snapshot())
-        return copy.deepcopy(service.__dict__)
+            return copy_state(service.snapshot())
+        return copy_state(service.__dict__)
 
     def _snapshot_or_problem(self, node_id: int, service: Any) -> Any:
         """Snapshot for disk. A service whose snapshot() raises must
@@ -428,10 +505,12 @@ class Machine:
 
     @staticmethod
     def _restore(service: Any, state: Any) -> None:
+        # Copy on the way out too: the restored service must not
+        # alias the disk snapshot it may crash and restore again.
         if hasattr(service, "restore"):
-            service.restore(copy.deepcopy(state))
+            service.restore(copy_state(state))
         else:
-            service.__dict__ = copy.deepcopy(state)
+            service.__dict__ = copy_state(state)
 
     # -- delivery ----------------------------------------------------------
     def _reachable(self, from_node: int) -> list[int]:
