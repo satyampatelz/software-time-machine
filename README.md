@@ -324,7 +324,15 @@ unavailability and its reason, crash/restart, snapshot/restore, and
 activity during a partition, all in `result.features`).
 Crash/restart restores a disk snapshot taken after every handler --
 deep copy of `__dict__` by default, or your own
-`snapshot()`/`restore(state)` to control what survives.
+`snapshot()`/`restore(state)` to control what survives. Snapshots use
+`sdk.copy_state`: plain data (dict/list/set/tuple of scalars) takes a
+fast path, anything else falls back to `copy.deepcopy`, isolation
+semantics identical either way. That took the queue example from
+deepcopy-dominated (~80% of its profile) to ~2.1x faster end-to-end
+(interleaved old-vs-new, median of 3: fixed queue 50 seeds 7.02s ->
+3.39s; fixed counter 100 seeds 3.31s -> 2.47s, ~1.3x; fixed KV 200
+seeds 1.29s -> 1.10s, ~1.2x; shared VM, ratios are the claim).
+Example numbers and hunt results are unchanged.
 
 Three runnable examples, buggy vs fixed, measured over 200 seeds each
 under the full fault model:
@@ -466,7 +474,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
    `test_results.py`, `test_nodes.py`, `test_report.py`,
    `test_profiles.py`, `test_queue.py`, `test_intensity.py`,
-   `test_serializability.py`, `test_sdk_hunt.py` -- 197 tests,
+   `test_serializability.py`, `test_sdk_hunt.py`,
+   `test_copy_state.py` -- 208 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -553,5 +562,5 @@ Not done, stated plainly:
       on the built-in ledger and the three SDK examples.
 - [ ] Richer fault timing in the SDK: `ctx.query` models
       reachability, not latency; snapshot-after-every-handler is
-      simple but not free (deepcopy dominates the queue example's
-      profile).
+      simple but not free (plain-data `copy_state` fast path cut the
+      queue example ~2.1x, but a snapshot still happens per handler).

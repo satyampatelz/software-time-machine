@@ -5,6 +5,29 @@ VM with the commands in the README; failure counts are seeds (of 500,
 40 payments each) in which buggy mode broke at least one rule, with
 fixed mode at 0/500 in every entry unless stated otherwise.
 
+## [Unreleased]
+
+### Performance
+
+- **SDK snapshot copy fast path** (`sdk.copy_state`, used by the
+  machine's disk snapshot/restore and the `Service` base class;
+  `test_copy_state.py` adds 11 tests): snapshotting after every
+  handler made `copy.deepcopy` ~80% of the fixed-queue example's
+  profile. Plain data (exact-type dict/list/set/tuple, scalar leaves
+  inline) now takes a lean memoised recursive copy -- shared
+  references stay shared, cycles survive -- and anything else falls
+  back to `copy.deepcopy` with the same memo. Isolation semantics
+  are identical: mutating live state after a snapshot never leaks
+  into disk, restore never aliases disk, a custom `snapshot()`
+  result is still copied. Interleaved old-vs-new, median of 3:
+  fixed queue 50 seeds 7.02s -> 3.39s (~2.1x), fixed counter 100
+  seeds 3.31s -> 2.47s (~1.3x), fixed KV 200 seeds 1.29s -> 1.10s
+  (~1.2x), buggy queue 200 seeds ~1.1x (shared VM; ratios are the
+  claim). Example numbers unchanged (counter 200/200 vs 0/200, KV
+  186/200 vs 0/200, queue 199/200 vs 0/200) and a pinned hunt
+  result (KV buggy, budget 100, hunt seed 0: 95 failures, corpus
+  30, first trace hash `0ca0d6c2ebc4feef`) is identical.
+
 ## [0.2.0] - 2026-12-27
 
 Second release: the ledger generalizes to N nodes, workload shape

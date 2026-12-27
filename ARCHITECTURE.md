@@ -363,6 +363,21 @@ payments in it.
   (e.g. exclude volatile caches). State mutated outside a handler, or
   held in globals/class attributes, is *not* on disk — that is the
   model, and it catches real bugs of the "forgot to persist" kind.
+  Copies go through `sdk.copy_state`: exact-type plain data
+  (dict/list/set/tuple, scalar leaves checked inline) takes a lean
+  recursive path with a memo, so shared references stay shared and
+  dict/list/set cycles survive; anything else (custom objects,
+  subclasses, `__deepcopy__`/`__getstate__`) falls back to
+  `copy.deepcopy` with the same memo, preserving aliasing across the
+  boundary. Isolation is identical to deepcopy — mutating live state
+  after a snapshot never leaks into disk, and restore copies again so
+  a service never aliases its own disk snapshot. This mattered:
+  snapshot deepcopy was ~80% of the fixed-queue example's profile
+  (36,548 snapshots per 50 seeds); interleaved old-vs-new medians:
+  queue fixed 50 seeds 7.02s -> 3.39s (~2.1x), counter fixed 100
+  seeds ~1.3x, KV fixed 200 seeds ~1.2x, buggy queue ~1.1x (its
+  snapshot is a small custom dict). Example numbers and a pinned
+  hunt result are unchanged, proven by test.
 - **Invariants** are `fn(replicas, history) -> problem | None`, checked
   at end of run against final replica objects plus the client-visible
   history (op id, client, method, args, node, invoke/response times,
