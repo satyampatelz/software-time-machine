@@ -400,6 +400,7 @@ works exactly the same.
 ## Run it
 
 ```bash
+python3 cli.py --version                    # 0.2.0
 python3 cli.py compare --seeds 500          # buggy vs fixed (parallel)
 python3 cli.py compare --seeds 500 --nodes 5   # 5-node cluster (quorum 3)
 python3 cli.py compare --seeds 2000 --workers 4
@@ -465,7 +466,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_parallel.py`, `test_sdk.py`, `test_hardening.py`,
    `test_results.py`, `test_nodes.py`, `test_report.py`,
    `test_profiles.py`, `test_queue.py`, `test_intensity.py`,
-   `test_serializability.py`, `test_sdk_hunt.py` -- 196 tests,
+   `test_serializability.py`, `test_sdk_hunt.py` -- 197 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -537,3 +538,20 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
 - [x] SDK coverage + hunt: `ctx.feature(...)` marks, automatic
       features, coverage-guided hunt over mutated faults/workloads
       with blind baseline; fixed examples 0/200 under hunt
+- [x] v0.2.0 release: N-node clusters, workload profiles, fault
+      intensity, serializability checker, SDK hunt, HTML reports,
+      ~1.6x performance pass, 197 tests
+
+Not done, stated plainly:
+
+- [ ] Run unmodified production code: this is single-process
+      simulation of Python services written against the SDK, not a
+      hypervisor (Antithesis-style DST runs real binaries). Closing
+      that gap is a different, much larger project.
+- [ ] A real user: no external service has been tested with this
+      yet, and there is no payer proof -- the measured results are
+      on the built-in ledger and the three SDK examples.
+- [ ] Richer fault timing in the SDK: `ctx.query` models
+      reachability, not latency; snapshot-after-every-handler is
+      simple but not free (deepcopy dominates the queue example's
+      profile).
