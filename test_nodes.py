@@ -135,19 +135,29 @@ class SingleNodeTests(unittest.TestCase):
             self.assertTrue(verdict["ok"],
                             f"seed {seed}: {verdict['problems']}")
 
-    def test_fixed_single_node_cannot_survive_disk_corruption(self) -> None:
-        # Honest limitation, pinned: with one node there is no replica
-        # to recover a corrupted WAL entry from, so an acked payment
-        # can be lost. Measured: 3/200 seeds (was 19/200 before the
-        # B16 seq-gap guard, which now rejects safely whenever the
-        # loss leaves a detectable seq gap; the remaining seeds lose
-        # the highest-seq entry, which leaves no gap to detect).
-        # This is exactly why quorum replication exists; nodes=1 is
-        # a sanity mode, not a safe deployment.
-        verdict = Cluster(42, "fixed", nodes=1).run()
-        self.assertFalse(verdict["ok"])
-        self.assertTrue(any("serializability" in p
-                            for p in verdict["problems"]))
+    def test_fixed_single_node_disk_corruption_rejects_safely(self) -> None:
+        # Safety now holds even at nodes=1, at a liveness price.
+        # Measured history: fixed single-node failed 19/200 seeds,
+        # then 3/200 after the B16 seq-gap guard (the remaining
+        # seeds lost the highest-seq entry, leaving no gap to
+        # detect), then 0/200 after nodes learned to remember
+        # quarantined seqs (known_missing_seqs, B21 soak fix): the
+        # node knows a committed entry is missing from its disk and
+        # rejects every later read/payment instead of deciding from
+        # incomplete state. Seed 42 was one of the 3: seq 2 is
+        # quarantined and everything after it rejects safely. The
+        # acked payment's data is still gone -- final sync restores
+        # it from the simulator's committed set, a real single node
+        # has no such oracle -- so nodes=1 remains a sanity mode,
+        # not a safe deployment: safety by refusing to work.
+        cluster = Cluster(42, "fixed", nodes=1)
+        verdict = cluster.run()
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        details = [e.detail for e in cluster.history]
+        self.assertTrue(
+            any("quorum state incomplete (missing seq [2])" in d
+                for d in details),
+            details)
 
 
 if __name__ == "__main__":

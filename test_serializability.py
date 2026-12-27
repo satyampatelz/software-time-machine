@@ -172,6 +172,26 @@ class IntegrationTests(unittest.TestCase):
             any("quorum state incomplete" in d for d in details),
             details)
 
+    def test_fixed_brutal_trailing_loss_seed_566(self) -> None:
+        # Caught by the B21 soak (brutal fixed 1/2000 before the
+        # fix): seq 1 committed on nodes {1,2}, node 2's copy was
+        # corrupted and quarantined on restart, node 1 was
+        # partitioned away, and the {0,2} quorum read answered a
+        # stale balance -- an empty WAL union looked like a short
+        # history, not a lost entry, because quarantine had erased
+        # the evidence seq 1 existed. Nodes now remember
+        # quarantined/corrupted seqs (known_missing_seqs), so the
+        # read and the next payment reject safely instead.
+        cluster = Cluster(566, "fixed", intensity="brutal")
+        verdict = cluster.run()
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["history_problems"], [])
+        details = [e.detail for e in cluster.history]
+        self.assertTrue(
+            any("quorum state incomplete (missing seq [1])" in d
+                for d in details),
+            details)
+
     def test_determinism_same_seed_same_problems(self) -> None:
         a = Cluster(11, "buggy").run()
         b = Cluster(11, "buggy").run()
