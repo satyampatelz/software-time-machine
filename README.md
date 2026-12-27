@@ -7,6 +7,10 @@ ledger inside a fake world where time, event order, network faults, and
 crashes are all controlled by one seed -- so any bug the machine finds
 can be **replayed exactly**, event by event.
 
+New here? Start with [TUTORIAL.md](TUTORIAL.md) -- 10 steps from
+clone to testing your own service, every command with its real
+expected output.
+
 ## What is real here
 
 - An **N-node replicated payment ledger** (`cluster.py`, default
@@ -505,7 +509,11 @@ self-payment) are rejected before they reach the ledger in both modes.
     `.github/workflows/tests.yml` -- CI on every push/PR: Python
     3.10/3.11/3.12, installs the package, runs the full test suite,
     a compare smoke test, and the examples. `LICENSE` -- MIT.
-12. `ARCHITECTURE.md` -- how determinism, faults, invariants, hunt,
+12. `TUTORIAL.md` -- step-by-step for a new user: clone, Ram demo,
+    one buggy seed + replay, compare, shrink, hunt, HTML report,
+    profile/intensity/nodes flags, write your own SDK service, run
+    the tests; every command with verified expected output.
+    `ARCHITECTURE.md` -- how determinism, faults, invariants, hunt,
     shrinker, and the SDK work, and the honest limits vs hypervisor
     DST. `CONTRIBUTING.md` -- setup, tests, determinism rules,
     checklists for adding a fault/feature/invariant.

@@ -31,6 +31,17 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **TUTORIAL.md**: 10-step walkthrough for a new user -- clone and
+  install, the Ram demo (1000, two payments of 700, balance -400),
+  one buggy seed + exact replay, compare 100 (buggy 96/100, fixed
+  0/100), shrink seed 2 (40 -> 3 payments), hunt budget 200 with
+  blind comparison (183 failures, 47/60 coverage vs blind 190,
+  44/60), HTML report, profile/intensity/nodes flags, writing a
+  tiny buggy counter service with the SDK and searching it, and
+  running the 209-test suite. Every command was run and its real
+  output shown (trimmed); the SDK snippet was extracted from the
+  tutorial and executed as written. Linked from the README intro
+  and files list.
 - **10000-seed soak results** (RESULTS.md soak section, README
   headline): compare 10000 seeds buggy 9356/10000 broke a rule
   (93.6%, history 8882/10000), fixed 0/10000; buggy failure-kind
