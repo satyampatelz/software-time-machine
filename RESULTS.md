@@ -117,6 +117,101 @@ Reading the table honestly:
   workload profiles below trigger it without any mutation:
   `hot-account` reaches negative balances in 346/500 buggy seeds.
 
+## Soak: 10000 seeds, plus spot soaks
+
+```bash
+python3 cli.py compare --seeds 10000 --workers 4
+python3 cli.py breakdown --mode buggy --seeds 10000 --workers 4
+python3 cli.py breakdown --mode fixed --seeds 10000 --workers 4   # all zero
+python3 cli.py compare --seeds 2000 --workers 4 --intensity brutal
+python3 cli.py compare --seeds 2000 --workers 4 --profile hot-account
+python3 cli.py compare --seeds 2000 --workers 4 --intensity brutal --profile hot-account
+python3 cli.py compare --seeds 2000 --workers 4 --nodes 5
+python3 cli.py compare --seeds 1000 --workers 4 --nodes 7
+```
+
+The biggest run yet, same setup (3 nodes, 40 payments, uniform,
+normal intensity unless stated). The soak earned its keep: its
+first brutal spot run found fixed mode failing 1/2000 seeds
+(seed 566, below), a real bug the 500-seed tables could not see.
+The numbers here are after that fix; the affected brutal soak was
+re-run, and fixed breakdown 10000 was re-run on the fixed code
+(buggy paths do not touch the changed code -- buggy 455/500 and
+brutal buggy 463/500 are unchanged, trace hashes unchanged).
+
+| run | buggy broke a rule | buggy history | fixed broke a rule |
+|-----|-------------------:|--------------:|-------------------:|
+| compare 10000 | **9356/10000 (93.6%)** | 8882/10000 (88.8%) | **0/10000** |
+| brutal, 2000 | 1858/2000 (92.9%) | 1746/2000 | **0/2000** |
+| hot-account, 2000 | 1941/2000 (97.1%) | 1741/2000 | **0/2000** |
+| brutal + hot-account, 2000 | 1865/2000 (93.3%) | 1746/2000 | **0/2000** |
+| 5 nodes, 2000 | 1884/2000 (94.2%) | 1811/2000 | **0/2000** |
+| 7 nodes, 1000 | 961/1000 (96.1%) | 909/1000 | **0/1000** |
+
+First failing buggy seed is 0 in every row. Wall times on the
+shared VM (counts are deterministic, times are not): compare
+10000 took 158s for 20000 runs (~126 runs/sec), breakdown buggy
+10000 164s, breakdown fixed 10000 96s; spot soaks 29s (brutal),
+47s (hot-account), 51s (5 nodes). A second measured pass on the
+same shared VM (heavier load) got the same counts with compare
+10000 in 213s, brutal 33s, hot-account 45s, brutal + hot-account
+33s, 7 nodes (1000 seeds) 36s -- counts reproduce, wall times do
+not.
+
+Failure-kind breakdown, buggy, 10000 seeds (classes overlap, as
+before; the three classes that never fired in 2000 seeds --
+negative-balance, money-conservation, ack-honesty -- still never
+fire in 10000 uniform seeds, for the workload reasons above):
+
+| failure class | seeds | % of seeds | % of failing | instances | first seed |
+|---------------|------:|-----------:|-------------:|----------:|-----------:|
+| history:serializability | 8343 | 83.4% | 89.2% | 8343 | 0 |
+| history:read-your-writes | 7215 | 72.2% | 77.1% | 20757 | 0 |
+| expired-committed | 3853 | 38.5% | 41.2% | 6710 | 0 |
+| convergence | 3761 | 37.6% | 40.2% | 3761 | 1 |
+| double-apply | 2613 | 26.1% | 27.9% | 4841 | 2 |
+| history:phantom-commit | 2614 | 26.1% | 27.9% | 3009 | 2 |
+| wal-checksum-corruption | 1831 | 18.3% | 19.6% | 1831 | 1 |
+| history:read-consistency | 1657 | 16.6% | 17.7% | 2114 | 1 |
+| history:monotonic-reads | 629 | 6.3% | 6.7% | 656 | 25 |
+| negative-balance | 0 | 0% | 0% | 0 | -- |
+| money-conservation | 0 | 0% | 0% | 0 | -- |
+| history:ack-honesty | 0 | 0% | 0% | 0 | -- |
+
+Fixed breakdown over the same 10000 seeds: every class zero.
+
+The bug the soak caught, honestly: brutal seed 566 committed seq 1
+on nodes {1,2}; node 2's copy was disk-corrupted, node 2 crashed
+and quarantined it on restart (recovery from peers failed -- node 1
+was partitioned away, node 0 never had it), and a later {0,2}
+quorum read answered a stale balance. The B16 seq-gap guard could
+not see it: quarantine had erased the evidence seq 1 existed, so
+an empty WAL union looked like a short history instead of a lost
+entry -- a trailing loss, the same shape as the old nodes=1
+highest-seq losses. Fix: nodes remember quarantined/corrupted
+seqs as disk metadata (`known_missing_seqs`, cleared when a valid
+copy lands back on disk), and quorum decisions treat any seq up
+to the highest known one that is absent from the checksum-valid
+union as missing, rejecting safely. Seed 566 now rejects the read
+and the next payment, then heals; pinned by a regression test.
+The same trailing-loss shape also fired at brutal + hot-account
+seed 1763 (fixed 1/2000 before the fix, 0/2000 after, in the
+table above).
+Side effect, also measured: single-node fixed mode went from
+3/200 failing seeds to 0/200 -- safety by refusing to work after
+corruption, since there is no replica to recover from (see the
+cluster-size section).
+
+Updated bound: 0 failures in 10000 iid seeds puts the per-seed
+fixed failure rate under ~0.03% at 95% confidence (rule of three:
+3/10000), *for this workload and fault model*. That is a bound on
+how often this model can break the fixed design, not a proof and
+not a production guarantee -- and seed 566 is the standing
+reminder that the bound was ~0.15% at 2000 seeds while a real bug
+sat at brutal seed 566, outside the headline configuration. The
+spot soaks exist because the headline configuration is not where
+the remaining bugs were.
+
 ## Coverage-guided hunt vs blind search
 
 ```bash
@@ -210,14 +305,19 @@ the serializability checker is stricter than the checks before it.
 Degenerate sizes, measured honestly: `--nodes 4` (quorum 3, same as 5
 -- even sizes waste a node) gives buggy 93/100, fixed 0/100.
 `--nodes 1` (quorum 1, partition impossible) gives buggy 112/200 and
-fixed 3/200 -- every fixed failure is a disk-corruption seed: with
-one node there is no replica to recover a corrupted WAL entry from,
-so an acked payment can be lost. It was 19/200 before the seq-gap
-guard: most losses now leave a detectable seq gap and reject safely
-instead, and the remaining 3 lose the highest-seq entry, which
-leaves no gap to detect. With corruption disabled, fixed
-single-node is 0/200. That is exactly the failure replication exists
-to prevent; nodes=1 is a sanity mode, not a safe deployment.
+fixed 0/200. That zero is safety by refusing to work: with one node
+there is no replica to recover a corrupted WAL entry from, so once
+an entry is quarantined the node remembers its seq
+(`known_missing_seqs`) and rejects every later read and payment
+rather than decide from incomplete state -- the acked payment's
+data is still gone (final sync restores it from the simulator's
+committed set; a real single node has no such oracle). The measured
+history: 19/200 fixed failures before the seq-gap guard, 3/200
+after it (highest-seq losses left no gap to detect), 0/200 after
+the quarantine-memory fix the B21 soak provoked. With corruption
+disabled, fixed single-node is also 0/200. Replication is what
+turns that refusal back into service; nodes=1 is a sanity mode,
+not a safe deployment.
 
 ## Workload profiles, 500 seeds each
 
@@ -320,7 +420,10 @@ unsafely to stay available: 0/500 safety or history violations --
 including serializability, after the seq-gap guard the checker
 itself provoked (brutal seed 145: a quorum read had answered a
 balance omitting a committed payment whose only quorum copy was
-disk-corrupted; fixed now rejects safely on a seq gap instead).
+disk-corrupted; fixed now rejects safely on a seq gap instead) and
+the quarantine-memory fix the soak provoked (brutal seed 566, in
+the soak section above -- outside this 500-seed table, which is
+why the table alone did not catch it).
 That is the correct trade for a payment ledger, and the table puts
 a number on its price. Buggy mode, which never rejects for safety,
 commits more and breaks a rule in 463/500 seeds.

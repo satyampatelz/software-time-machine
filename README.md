@@ -49,9 +49,10 @@ can be **replayed exactly**, event by event.
   cap, inconclusive reported as inconclusive) decides whether any
   other order explains the history. Buggy reads hit a single possibly
   stale replica; fixed reads are quorum reads with WAL catch-up, and
-  reject safely if the quorum union has a seq gap (its only copy of a
-  committed entry was the disk-corrupted one -- a real fixed-mode bug
-  this checker caught under brutal faults, seed 145).
+  reject safely if the quorum union is missing a committed seq --
+  a seq gap, or a seq a peer knows was quarantined as corrupted
+  (real fixed-mode bugs this checker caught under brutal faults:
+  seed 145, then seed 566 in the 10000-seed soak).
 - A **CLI** (`cli.py`) to search seeds, replay a failure, write a JSON
   report with the full trace or a standalone HTML report of one run,
   and compare buggy vs fixed.
@@ -119,8 +120,9 @@ Same workload, same faults, two implementations:
   quorum's time interval (commit only when even the latest possible
   true time is before the deadline), and every WAL entry carries a
   checksum verified on restart -- corrupted entries are quarantined
-  and recovered from peers. If a quorum's WAL union has a seq gap
-  (its only copy of a committed entry was corrupted), reads and
+  and recovered from peers. If a quorum's WAL union is missing a
+  committed seq (its only copy of an entry was corrupted, including
+  a trailing loss a peer remembers quarantining), reads and
   payments reject safely rather than decide from incomplete state.
 
 Measured on this machine (40 payments each; full tables, failure-kind
@@ -132,9 +134,23 @@ do not prove are in [RESULTS.md](RESULTS.md)):
              fixed   0/500
 2000 seeds:  buggy 1853/2000 broke a rule (92.7%, history: 1765/2000)
              fixed    0/2000
+10000 seeds: buggy 9356/10000 broke a rule (93.6%, history: 8882/10000)
+             fixed    0/10000
 500 seeds, 5 nodes:  buggy 458/500 (history: 435/500), fixed 0/500
 500 seeds, 7 nodes:  buggy 478/500 (history: 453/500), fixed 0/500
+2000 seeds, brutal:      buggy 1858/2000 (history: 1746/2000), fixed 0/2000
+2000 seeds, hot-account: buggy 1941/2000 (history: 1741/2000), fixed 0/2000
+2000 seeds, 5 nodes:     buggy 1884/2000 (history: 1811/2000), fixed 0/2000
 ```
+
+The 10000-seed soak also caught a real fixed-mode bug the smaller
+tables could not see (brutal seed 566: a quarantined corrupted
+entry erased the evidence a committed seq existed, and a quorum
+read answered stale). It is fixed -- nodes remember
+quarantined/corrupted seqs and reject safely -- the affected soak
+was re-run clean, and RESULTS.md tells the whole story, including
+what 0/10000 does and does not prove (rule-of-three bound ~0.03%
+per seed, for this workload and fault model; not a proof).
 
 Workload profiles, 500 seeds each, 3 nodes (full table in RESULTS.md):
 
@@ -475,7 +491,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_results.py`, `test_nodes.py`, `test_report.py`,
    `test_profiles.py`, `test_queue.py`, `test_intensity.py`,
    `test_serializability.py`, `test_sdk_hunt.py`,
-   `test_copy_state.py` -- 208 tests,
+   `test_copy_state.py` -- 209 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -494,9 +510,11 @@ self-payment) are rejected before they reach the ledger in both modes.
     DST. `CONTRIBUTING.md` -- setup, tests, determinism rules,
     checklists for adding a fault/feature/invariant.
     `CHANGELOG.md` -- release history with measured numbers.
-    `RESULTS.md` -- the 2000-seed measured run: compare table,
-    failure-kind breakdown, hunt vs blind at budget 1000, and an
-    honest reading of what fixed 0/2000 does and does not prove.
+    `RESULTS.md` -- the measured runs up to the 10000-seed soak:
+    compare tables, failure-kind breakdowns, spot soaks (brutal,
+    hot-account, 5 nodes at 2000 seeds), hunt vs blind at budget
+    1000, and an honest reading of what fixed 0/10000 does and does
+    not prove.
     `results.py` -- the breakdown aggregation behind it
     (`cli.py breakdown`).
 13. `report.py` -- standalone HTML report for one run (`run --html`,
