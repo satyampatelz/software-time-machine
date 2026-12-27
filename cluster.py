@@ -542,6 +542,16 @@ class Node:
     node_id: int
     balances: dict[str, int]
     wal: list[Entry] = field(default_factory=list)  # disk: survives crash
+    # Disk metadata: seqs this node knows were committed but whose
+    # only local copy was quarantined as corrupted (or is corrupted
+    # in place). Survives crash like the WAL. Without it, quarantine
+    # erases the evidence that the entry ever existed, and a quorum
+    # whose union is empty (or ends below that seq) cannot tell a
+    # trailing loss from a short history -- it would answer stale
+    # balances / decide payments from incomplete state (brutal
+    # seed 566, caught by the B21 soak). Cleared when a valid copy
+    # of the seq lands back on disk (append_wal).
+    known_missing_seqs: set[int] = field(default_factory=set)
     applied: set[str] = field(default_factory=set)
     apply_count: dict[str, int] = field(default_factory=dict)
     alive: bool = True
@@ -580,6 +590,10 @@ class Node:
     def append_wal(self, entry: Entry) -> None:
         self.wal.append(entry)
         self._wal_seqs.add(entry.seq)
+        # A valid copy is back on disk: this seq is no longer
+        # known-missing (entries are only appended checksum-valid;
+        # corruption flips a field in place afterwards).
+        self.known_missing_seqs.discard(entry.seq)
 
     def discard_wal_entry(self, entry: Entry) -> None:
         self.wal.remove(entry)
@@ -623,6 +637,11 @@ class Node:
         """
         corrupted = [e for e in self.wal if not e.checksum_ok()]
         if verify_checksum and corrupted:
+            # Quarantine the entries, but remember their seqs: they
+            # were committed, and until a valid copy is recovered
+            # this node must not let a quorum decide as if they
+            # never existed.
+            self.known_missing_seqs.update(e.seq for e in corrupted)
             self.wal = [e for e in self.wal if e.checksum_ok()]
             self._wal_seqs = {e.seq for e in self.wal}
         else:
@@ -912,9 +931,19 @@ class Cluster:
         the gaps before catch-up are the gaps after it, and callers
         need not rescan every WAL to ask."""
         # Only checksum-valid entries are exchanged: a corrupted disk
-        # copy must never spread to peers through catch-up.
-        union = {e.payment_id: e for peer in peers for e in peer.wal
-                 if e.checksum_ok()}
+        # copy must never spread to peers through catch-up. Its seq
+        # is still evidence, though: a corrupted entry in a peer's
+        # WAL proves that seq was committed, so it counts as
+        # known-missing until a valid copy turns up in the union.
+        union: dict[str, Entry] = {}
+        known: set[int] = set()
+        for peer in peers:
+            known.update(peer.known_missing_seqs)
+            for e in peer.wal:
+                if e.checksum_ok():
+                    union[e.payment_id] = e
+                else:
+                    known.add(e.seq)
         entries = sorted(union.values(), key=attrgetter("seq"))
         union_pids = union.keys()
         for peer in peers:
@@ -925,28 +954,45 @@ class Cluster:
                 for entry in entries:
                     if entry.payment_id in missing_pids:
                         peer.apply(entry, idempotent=True)
-        seqs = {e.seq for e in entries}
-        if not seqs:
-            return []
-        return [s for s in range(1, max(seqs) + 1) if s not in seqs]
+        return self._missing_seqs({e.seq for e in entries}, known)
+
+    @staticmethod
+    def _missing_seqs(valid_seqs: set[int],
+                      known_seqs: set[int]) -> list[int]:
+        """Committed seqs absent from the checksum-valid union.
+
+        Seqs are assigned contiguously from 1 at commit, so every
+        seq up to the highest one anyone in the quorum knows about
+        -- valid in the union, corrupted in a peer's WAL, or
+        remembered from a quarantine -- was committed. Any of those
+        not in the valid union is a committed entry this quorum
+        cannot see: deciding (balance check, balance read) from
+        such state would silently omit that payment, so callers
+        reject safely instead. The known-seqs term is what catches
+        a trailing loss (highest seq, or an empty union): brutal
+        seed 566 committed seq 1 on nodes {1,2}, node 2's copy was
+        corrupted and quarantined on restart, node 1 was
+        partitioned away, and the {0,2} quorum read answered a
+        stale balance because an empty union looked like a short
+        history rather than a lost entry."""
+        horizon = max(valid_seqs | known_seqs, default=0)
+        return [s for s in range(1, horizon + 1)
+                if s not in valid_seqs]
 
     def _quorum_missing_seqs(self, peers: list[Node]) -> list[int]:
-        """Seq gaps in the quorum's checksum-valid WAL union.
-
-        Fixed-mode seqs are assigned contiguously from 1 at commit,
-        so a union holding seq k but not some seq below k is missing
-        a committed entry -- its only copy in this quorum was
-        corrupted/quarantined, or it lives on the far side of a
-        partition. Deciding (balance check, balance read) from such
-        state would silently omit that payment, so callers reject
-        safely instead. An empty union has no gap to detect (and a
-        highest-seq entry lost to corruption on a single node stays
-        undetectable -- the documented nodes=1 limit)."""
-        seqs = {e.seq for peer in peers for e in peer.wal
-                if e.checksum_ok()}
-        if not seqs:
-            return []
-        return [s for s in range(1, max(seqs) + 1) if s not in seqs]
+        """Seq gaps in the quorum's checksum-valid WAL union,
+        counting corrupted/quarantined seqs peers know about (see
+        _missing_seqs)."""
+        valid: set[int] = set()
+        known: set[int] = set()
+        for peer in peers:
+            known.update(peer.known_missing_seqs)
+            for e in peer.wal:
+                if e.checksum_ok():
+                    valid.add(e.seq)
+                else:
+                    known.add(e.seq)
+        return self._missing_seqs(valid, known)
 
     def _build_faults(self) -> None:
         # Fault schedule has its own RNG stream: it depends only on the
@@ -1452,11 +1498,18 @@ class Cluster:
                 for bad in [e for e in node.wal if not e.checksum_ok()]:
                     self.features.add("checksum-mismatch-detected")
                     node.discard_wal_entry(bad)
+                    # Same quarantine memory as restart: until a
+                    # valid copy is back on disk (append_wal clears
+                    # it), this seq is known-missing.
+                    node.known_missing_seqs.add(bad.seq)
                     true_entry = self.committed.get(bad.payment_id)
                     if true_entry is not None and \
                             not node.has_wal_entry(true_entry):
                         node.append_wal(true_entry.copy())
                         self.features.add("corruption-recovered-from-peers")
+                    elif any(e.seq == bad.seq and e.checksum_ok()
+                             for e in node.wal):
+                        node.known_missing_seqs.discard(bad.seq)
             if not node.alive:
                 # Same restart path as the scheduled restart, checksum
                 # verification included; sync below then repairs any
