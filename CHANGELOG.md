@@ -5,13 +5,23 @@ VM with the commands in the README; failure counts are seeds (of 500,
 40 payments each) in which buggy mode broke at least one rule, with
 fixed mode at 0/500 in every entry unless stated otherwise.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-27
+
+Second release: the ledger generalizes to N nodes, workload shape
+and fault severity become dials, the history checker grows a
+serializability check (which caught a real fixed-mode bug), the SDK
+gains coverage-guided hunt, and a profile-driven performance pass
+makes runs ~1.6x faster with bit-identical behaviour. 197 tests,
+zero runtime dependencies. Headline measured results at release:
+buggy 455/500 seeds broke a rule (1853/2000), fixed 0/500 and
+0/2000; fixed also 0/500 at 5 and 7 nodes, under every workload
+profile, and at every fault intensity.
 
 ### Added
 
 - **SDK coverage + hunt for user services** (`ctx.feature(name)`
   marks, `sdk.AUTO_FEATURES`, `sdk.hunt(...)` / `sdk.blind_hunt(...)`;
-  `test_sdk_hunt.py` adds 14 tests, suite now 196): automatic
+  `test_sdk_hunt.py` adds 14 tests): automatic
   features for faults fired, drops/duplicates, query unavailability
   and its reason, crash/restart, disk snapshot/restore, handler
   errors, and activity during a partition, plus service-marked
@@ -120,6 +130,50 @@ fixed mode at 0/500 in every entry unless stated otherwise.
   byte-identical on re-render; unwritable path is a clean error
   (exit 2). `test_report.py` adds 15 tests (suite now 125).
   Measured results unchanged: buggy 430/500, fixed 0/500.
+
+- **N-node clusters** (`Cluster(nodes=3)`, `--nodes` on run/replay/
+  search/compare/hunt/shrink/bench/breakdown): quorum is a majority
+  (`floor(N/2)+1`), the partition cuts a seed-chosen minority subset,
+  and crash/pause/corruption victims, clock skews, and workload/read
+  routing are all N-aware. Default 3-node runs are bit-identical to
+  before (same trace hashes, same numbers -- pinned by tests). Even
+  sizes are allowed but waste a node (4 needs a quorum of 3, like 5).
+  Measured 500 seeds: 5 nodes buggy 458/500 (history 435), fixed
+  0/500; 7 nodes buggy 478/500 (history 453), fixed 0/500 -- buggy
+  gets worse as the cluster grows (more stale single-replica reads).
+  `--nodes 1` runs as a degenerate single node (no partition
+  possible); fixed there fails only on disk-corruption seeds with no
+  replica to recover from (3/200 after the seq-gap guard below).
+  Coverage features grew 55 -> 60 (`quorum-1/4/5/6/7`).
+  `test_nodes.py` adds 12 tests.
+- **Failure-kind breakdown + RESULTS.md** (`results.py`,
+  `cli.py breakdown`): every problem classified into a failure class
+  (ledger classes plus history sub-classes, now including
+  `history:serializability`), aggregated deterministically over seed
+  ranges in parallel -- identical counts for any worker count.
+  RESULTS.md records the 2000-seed measured run with a reproduce
+  command per number and an honest reading of fixed 0/2000 (a
+  rule-of-three ~0.15% upper bound under this fault model and
+  workload, not a proof). At 2000 seeds the largest buggy classes
+  are serializability (1673 seeds) and read-your-writes (1427);
+  negative-balance, money-conservation, and ack-honesty never fire
+  under the uniform workload, which the profiles above then fix.
+  `test_results.py` adds 8 tests.
+- **`--version`** on the CLI (prints the package version, kept in
+  sync with `pyproject.toml` by a test).
+
+### Changed
+
+- **Headline buggy numbers rose because the checker got stricter,
+  not because the buggy system changed**: 430/500 -> 455/500 and
+  1768/2000 -> 1853/2000 when the serializability check landed
+  (see Added). Fixed stayed 0/500 and 0/2000 throughout. Tables in
+  README.md and RESULTS.md carry the current numbers; the 0.1.0
+  entry below keeps its original measured block.
+- **Coverage denominator 55 -> 60 features** with the N-node quorum
+  features, so hunt coverage fractions are not directly comparable
+  to 0.1.0's (hunt budget 200 buggy: 183 failures, 47/60, vs blind
+  190, 44/60; fixed hunt 0 failures, 35/60).
 
 ### Performance
 
