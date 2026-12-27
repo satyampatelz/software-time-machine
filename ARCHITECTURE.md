@@ -123,7 +123,7 @@ only) — plus a final sync after all fault windows close.
 | Replication | Best-effort, 25% of replication messages dropped | Applied to the reachable quorum at commit; gossip + catch-up repair the rest |
 | Clock / expiry | Trusts its own clock (raw skew up to ±200 ms) | Synced clocks (residual ≤ ±20 ms) + quorum time-interval expiry (below) |
 | WAL on restart | Replayed unchecked | Checksum verified; corrupted entries quarantined and recovered from peers |
-| Balance reads | Single, possibly stale, replica | Quorum read with WAL catch-up before answering; seq-gap in the quorum union (corrupted intersecting copy) rejects safely |
+| Balance reads | Single, possibly stale, replica | Quorum read with WAL catch-up before answering; a committed seq missing from the quorum union (corrupted intersecting copy, incl. remembered quarantines) rejects safely |
 
 The buggy mode is not a strawman of one bug; it is the compound of the
 classic mistakes, so each fault below has something real to break.
@@ -281,7 +281,15 @@ a union holding seq *k* but missing a lower seq is provably
 incomplete) and rejects the read — and, by the same guard, a payment
 whose balance check would decide from incomplete state — safely
 instead of answering from it. Safety over liveness, again measured in
-RESULTS.md.
+RESULTS.md. The 10000-seed soak found the guard's blind spot (brutal
+seed 566): when the corrupted copy is quarantined on restart and
+the surviving copy is partitioned away, the quorum union can be
+*empty* — no gap to detect, because quarantine erased the evidence
+the seq existed. Nodes now remember quarantined/corrupted seqs as
+disk metadata (`known_missing_seqs`, cleared when a valid copy
+lands back on disk), and the guard treats every seq up to the
+highest known one that is absent from the checksum-valid union as
+missing. Trailing losses reject safely too.
 
 ## Coverage features and the hunt
 
@@ -500,11 +508,15 @@ seeds per second with zero behavioural drift:
   a clean behaviour — reject safely — instead of acking and hoping.
   Even cluster sizes are allowed but waste a node (4 nodes need a
   quorum of 3, like 5). A single node (`--nodes 1`, quorum 1) cannot
-  be partitioned and cannot survive disk corruption -- there is no
-  replica to recover a corrupted WAL entry from, measured at 3/200
-  fixed-mode seeds (19/200 before the seq-gap guard; the remaining
-  losses are highest-seq entries, which leave no gap to detect),
-  every one a corruption seed. Generalizing to N kept default-3
+  be partitioned and cannot recover from disk corruption -- there
+  is no replica to recover a corrupted WAL entry from. It keeps
+  safety only by refusing to work afterwards: the quarantined seq
+  is remembered (`known_missing_seqs`) and every later read/payment
+  rejects safely. Measured fixed-mode failures: 19/200 seeds
+  before the seq-gap guard, 3/200 after it (highest-seq losses),
+  0/200 after quarantine memory -- with the acked data still gone,
+  which final sync masks by restoring from the simulator's
+  committed set. Generalizing to N kept default-3
   runs bit-identical (same trace hashes), pinned by `test_nodes.py`.
 - **TrueTime-style interval expiry.** No single clock is trusted. Fixed
   mode syncs clocks to a ±20 ms residual bound and commits only when the

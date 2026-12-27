@@ -7,6 +7,45 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Quarantine memory for corrupted WAL entries**
+  (`Node.known_missing_seqs` in `cluster.py`; regression tests in
+  `test_serializability.py` / `test_nodes.py`, suite 208 -> 209):
+  the 10000-seed soak's brutal spot run found fixed mode failing
+  1/2000 seeds (seed 566). Seq 1 committed on nodes {1,2}, node
+  2's copy was disk-corrupted and quarantined on restart, node 1
+  was partitioned away, and a {0,2} quorum read answered a stale
+  balance: quarantine had erased the evidence seq 1 existed, so
+  the seq-gap guard saw an empty union and called it a short
+  history. Nodes now remember quarantined/corrupted seqs as disk
+  metadata (cleared when a valid copy lands back on disk), and
+  quorum reads/payments reject safely if any seq up to the
+  highest known one is absent from the checksum-valid union --
+  trailing losses included. Brutal soak re-run: fixed 0/2000.
+  Single-node fixed mode went 3/200 -> 0/200 failing seeds
+  (safety by refusing to work after corruption; the acked data
+  is still gone). Headline numbers unchanged: buggy 455/500,
+  fixed 0/500, trace hashes unchanged, brutal fixed avg committed
+  still 7.1/40.
+
+### Added
+
+- **10000-seed soak results** (RESULTS.md soak section, README
+  headline): compare 10000 seeds buggy 9356/10000 broke a rule
+  (93.6%, history 8882/10000), fixed 0/10000; buggy failure-kind
+  breakdown at 10000 (serializability 8343 seeds, read-your-writes
+  7215, negative-balance/money-conservation/ack-honesty still
+  0/10000 under the uniform workload), fixed breakdown all zero.
+  Spot soaks at 2000 seeds: brutal buggy 1858/2000 fixed 0/2000,
+  hot-account buggy 1941/2000 fixed 0/2000, brutal + hot-account
+  buggy 1865/2000 fixed 0/2000 (1/2000 before the fix above, seed
+  1763), 5 nodes buggy 1884/2000 fixed 0/2000, 7 nodes (1000
+  seeds) buggy 961/1000 fixed 0/1000. Rule-of-three bound updated: 0/10000
+  puts the per-seed fixed failure rate under ~0.03% at 95%
+  confidence for this workload and fault model -- a bound, not a
+  proof, with seed 566 as the reminder of why.
+
 ### Performance
 
 - **SDK snapshot copy fast path** (`sdk.copy_state`, used by the
