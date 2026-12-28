@@ -51,3 +51,4 @@ jobs:
           python example_kv.py
           python example_queue.py
           python example_election.py
+          python example_inventory.py
