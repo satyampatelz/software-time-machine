@@ -42,7 +42,7 @@ from report import write_report
 from results import breakdown, format_breakdown
 from shrink import shrink
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def _non_negative_int(text: str) -> int:
