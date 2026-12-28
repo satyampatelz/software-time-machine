@@ -354,7 +354,7 @@ deepcopy-dominated (~80% of its profile) to ~2.1x faster end-to-end
 seeds 1.29s -> 1.10s, ~1.2x; shared VM, ratios are the claim).
 Example numbers and hunt results are unchanged.
 
-Five runnable examples, buggy vs fixed, measured over 200 seeds each
+Six runnable examples, buggy vs fixed, measured over 200 seeds each
 under the full fault model:
 
 ```
@@ -390,6 +390,18 @@ buggy: 197/200 seeds broke no-oversell     (10 units, 30 buyers + retries;
 fixed:   0/200 seeds broke no-oversell     (quorum slot reservation +
                                             idempotency key persisted;
                                             avg 9.9 of 10 units sold)
+
+python3 example_lock.py
+buggy: 195/200 seeds broke no-stale-write  (24 clients, 150ms lease,
+                                            work 50-190ms; a holder
+                                            paused/slow past its lease
+                                            wakes and overwrites the
+                                            newer value; avg 19.2
+                                            writes accepted)
+fixed:   0/200 seeds broke no-stale-write  (quorum-issued fencing
+                                            token, storage rejects
+                                            stale tokens; avg 10.0
+                                            writes accepted)
 ```
 
 `hunt(...)` is the coverage-guided search for services: a corpus of
@@ -471,6 +483,7 @@ python3 example_kv.py                        # SDK: buggy vs fixed KV store
 python3 example_queue.py                     # SDK: buggy vs fixed job queue
 python3 example_election.py                  # SDK: buggy vs fixed leader election
 python3 example_inventory.py                 # SDK: buggy vs fixed flash-sale inventory
+python3 example_lock.py                      # SDK: buggy vs fixed lock + fencing token
 python3 -m unittest discover -p 'test_*.py' -v
 ```
 
@@ -506,7 +519,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    history, seed search + replay, coverage-guided hunt + blind
    baseline over mutated faults/workloads.
    `example_counter.py` / `example_kv.py` / `example_queue.py` /
-   `example_election.py` / `example_inventory.py`
+   `example_election.py` / `example_inventory.py` /
+   `example_lock.py`
    -- buggy vs fixed services
    with measured failure rates.
 9. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
@@ -518,7 +532,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_profiles.py`, `test_queue.py`, `test_intensity.py`,
    `test_serializability.py`, `test_sdk_hunt.py`,
    `test_copy_state.py`, `test_election.py`,
-   `test_inventory.py` -- 235 tests,
+   `test_inventory.py`, `test_lock.py` -- 248 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -612,7 +626,7 @@ Not done, stated plainly:
       that gap is a different, much larger project.
 - [ ] A real user: no external service has been tested with this
       yet, and there is no payer proof -- the measured results are
-      on the built-in ledger and the five SDK examples.
+      on the built-in ledger and the six SDK examples.
 - [ ] Richer fault timing in the SDK: `ctx.query` models
       reachability, not latency; snapshot-after-every-handler is
       simple but not free (plain-data `copy_state` fast path cut the

@@ -433,9 +433,9 @@ corruption -- buggy breaks a rule in 260/500 seeds, almost all of
 them history violations (254/500): a single stale replica answering
 a balance read is enough, no dramatic fault required.
 
-## SDK examples, 200 seeds each (added 2026-12-28, v0.3.0)
+## SDK examples, 200 seeds each (added 2026-12-28; lock example after v0.3.0)
 
-Five runnable services written against the SDK, buggy vs fixed,
+Six runnable services written against the SDK, buggy vs fixed,
 full fault model (delay/drop/duplicate/partition/pause/crash),
 200 seeds each unless stated:
 
@@ -445,6 +445,7 @@ python3 example_kv.py
 python3 example_queue.py
 python3 example_election.py
 python3 example_inventory.py
+python3 example_lock.py
 ```
 
 | example | invariant | buggy broke it | fixed broke it |
@@ -454,9 +455,11 @@ python3 example_inventory.py
 | job queue | exactly-once | 199/200 (lost 87, duplicated 198) | **0/200** |
 | leader election | one leader per term, distinct majority | 75/200 (two leaders in all 75); 64/100 at 5 nodes | **0/200**; 0/100 at 5 nodes |
 | inventory | confirmed <= stock, no key twice, stock >= 0 | 197/200 (oversold 161, same key twice 91, negative stock 172; avg 12.7 buyers confirmed for 10 units) | **0/200** (avg 9.9 of 10 units sold) |
+| distributed lock | no stale holder overwrites a newer write (fencing order) | 195/200 (24 clients, 150ms lease, work 50-190ms; avg 19.2 writes accepted) | **0/200** (avg 10.0 writes accepted) |
 
 Fixed-mode liveness is part of the claim, not an afterthought:
 election had a leader present at the end of every run checked
-(100/100 seeds), and inventory still sold avg 9.9 of 10 units --
-safety was not bought by refusing to work. The full suite at
-v0.3.0 is 235 tests.
+(100/100 seeds), inventory still sold avg 9.9 of 10 units, and
+the fenced lock still accepted avg 10.0 writes per run -- safety
+was not bought by refusing to work. The full suite at v0.3.0 is
+235 tests; with the lock example it is 248 tests.

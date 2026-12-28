@@ -7,6 +7,25 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ## [Unreleased]
 
+### Added
+
+- **SDK example 6: distributed lock with fencing token**
+  (`example_lock.py`, `test_lock.py`, suite 235 -> 248): Kleppmann's
+  classic lease problem -- 24 clients (+1 retry each) hold a 150ms
+  lease from a 3-node lock service, work 50-190ms, then write to
+  shared storage, full fault model. Buggy lock checks local state,
+  grants locally, broadcasts "locked", writes unconditionally and
+  releases without checking the holder, with holder/write-log
+  memory-only -- measured 195/200 seeds broke no-stale-write (a
+  holder paused or slow past its lease wakes and overwrites the
+  newer value; avg 19.2 writes accepted, first seed 0). Fixed lock
+  issues a strictly increasing fencing token from a majority
+  (grant record + counter persisted in the disk snapshot), storage
+  records a write on a majority only if its token beats every
+  accepted token and fences off stale holders, and release only
+  clears a matching token -- 0/200 broke no-stale-write, avg 10.0
+  writes accepted (safety not bought by rejecting everyone).
+
 ## [0.3.0] - 2026-12-28
 
 Third release: the ledger survives a 10000-seed soak (buggy
