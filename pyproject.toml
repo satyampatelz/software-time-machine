@@ -45,6 +45,7 @@ py-modules = [
     "demo",
     "engine",
     "example_counter",
+    "example_election",
     "example_kv",
     "example_queue",
     "history",
