@@ -48,6 +48,7 @@ py-modules = [
     "example_election",
     "example_inventory",
     "example_kv",
+    "example_lock",
     "example_queue",
     "history",
     "hunt",
