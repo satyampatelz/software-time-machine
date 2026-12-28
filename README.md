@@ -354,7 +354,7 @@ deepcopy-dominated (~80% of its profile) to ~2.1x faster end-to-end
 seeds 1.29s -> 1.10s, ~1.2x; shared VM, ratios are the claim).
 Example numbers and hunt results are unchanged.
 
-Four runnable examples, buggy vs fixed, measured over 200 seeds each
+Five runnable examples, buggy vs fixed, measured over 200 seeds each
 under the full fault model:
 
 ```
@@ -380,6 +380,16 @@ fixed:   0/200 seeds broke election safety  (one persisted vote per term
                                             + majority + leader lease;
                                             also 0/100 at 5 nodes, where
                                             buggy broke 64/100)
+
+python3 example_inventory.py
+buggy: 197/200 seeds broke no-oversell     (10 units, 30 buyers + retries;
+                                            oversold in 161 seeds, same
+                                            key confirmed twice in 91,
+                                            negative stock in 172; avg
+                                            12.7 buyers confirmed)
+fixed:   0/200 seeds broke no-oversell     (quorum slot reservation +
+                                            idempotency key persisted;
+                                            avg 9.9 of 10 units sold)
 ```
 
 `hunt(...)` is the coverage-guided search for services: a corpus of
@@ -460,6 +470,7 @@ python3 example_counter.py                   # SDK: buggy vs fixed counter
 python3 example_kv.py                        # SDK: buggy vs fixed KV store
 python3 example_queue.py                     # SDK: buggy vs fixed job queue
 python3 example_election.py                  # SDK: buggy vs fixed leader election
+python3 example_inventory.py                 # SDK: buggy vs fixed flash-sale inventory
 python3 -m unittest discover -p 'test_*.py' -v
 ```
 
@@ -495,7 +506,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    history, seed search + replay, coverage-guided hunt + blind
    baseline over mutated faults/workloads.
    `example_counter.py` / `example_kv.py` / `example_queue.py` /
-   `example_election.py`
+   `example_election.py` / `example_inventory.py`
    -- buggy vs fixed services
    with measured failure rates.
 9. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
@@ -506,7 +517,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_results.py`, `test_nodes.py`, `test_report.py`,
    `test_profiles.py`, `test_queue.py`, `test_intensity.py`,
    `test_serializability.py`, `test_sdk_hunt.py`,
-   `test_copy_state.py`, `test_election.py` -- 222 tests,
+   `test_copy_state.py`, `test_election.py`,
+   `test_inventory.py` -- 235 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment

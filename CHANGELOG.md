@@ -31,6 +31,27 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK example 5: inventory reservation / oversell**
+  (`example_inventory.py`, `test_inventory.py`, suite 222 -> 235):
+  flash sale -- 10 units, 30 buyers plus 10 client retries with the
+  same idempotency key, 3 nodes, full fault model. Buggy inventory
+  checks local stock, decrements locally, broadcasts "decrement"
+  and confirms immediately, with no idempotency anywhere and the
+  confirmed-buyer list memory-only -- measured 197/200 seeds broke
+  no-oversell (oversold in 161 seeds, same key confirmed as two
+  reservations in 91, negative stock in 172; avg 12.7 distinct
+  buyers confirmed for 10 units, first seed 0 with 16). Fixed
+  inventory makes every unit a numbered slot: reserve checks a
+  majority for an already-committed idempotency key (retry replays
+  the answer, never a second unit), records a leased hold on a
+  majority, commits it on a majority, and only then confirms;
+  uncommitted holds expire and release the slot, committed slots
+  persist in the disk snapshot and gossip after a partition heals
+  -- 0/200 seeds broke no-oversell, avg 9.9 of 10 units still sold
+  (safety is not "confirm nobody"). Invariant: confirmed
+  reservations <= stock, no key confirmed twice, stock never
+  negative. Added to `pyproject.toml` py-modules, the CI examples
+  smoke test, and the README examples/files/run-it lists.
 - **SDK example 4: leader election** (`example_election.py`,
   `test_election.py`, suite 209 -> 222): 3/5 nodes, terms, vote
   requests and heartbeats on SDK timers/messages under the full
