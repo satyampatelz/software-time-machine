@@ -50,3 +50,4 @@ jobs:
           python example_counter.py
           python example_kv.py
           python example_queue.py
+          python example_election.py
