@@ -52,3 +52,4 @@ jobs:
           python example_queue.py
           python example_election.py
           python example_inventory.py
+          python example_lock.py
