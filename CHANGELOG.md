@@ -7,6 +7,19 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+Third release: the ledger survives a 10000-seed soak (buggy
+9356/10000 broke a rule, fixed 0/10000) after the soak itself
+caught and fixed one fixed-mode bug, a 10-step TUTORIAL.md lands,
+SDK snapshots get a plain-data fast path, and two new SDK examples
+-- leader election and flash-sale inventory -- join counter, KV
+and queue. 235 tests, zero runtime dependencies. Headline measured
+results at release: ledger buggy 455/500 (9356/10000 in the soak),
+fixed 0/500 (0/10000); election buggy 75/200 two-leader seeds,
+fixed 0/200; inventory buggy 197/200 oversold, fixed 0/200 with
+avg 9.9 of 10 units sold.
+
 ### Fixed
 
 - **Quarantine memory for corrupted WAL entries**
