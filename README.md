@@ -447,7 +447,7 @@ works exactly the same.
 ## Run it
 
 ```bash
-python3 cli.py --version                    # 0.2.0
+python3 cli.py --version                    # 0.3.0
 python3 cli.py compare --seeds 500          # buggy vs fixed (parallel)
 python3 cli.py compare --seeds 500 --nodes 5   # 5-node cluster (quorum 3)
 python3 cli.py compare --seeds 2000 --workers 4
@@ -599,6 +599,10 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
 - [x] v0.2.0 release: N-node clusters, workload profiles, fault
       intensity, serializability checker, SDK hunt, HTML reports,
       ~1.6x performance pass, 197 tests
+- [x] v0.3.0 release: 10000-seed soak (buggy 9356/10000, fixed
+      0/10000), quarantine-memory fix, TUTORIAL.md, SDK snapshot
+      fast path (~2.1x queue example), leader-election and
+      inventory-oversell examples, 235 tests
 
 Not done, stated plainly:
 
@@ -608,7 +612,7 @@ Not done, stated plainly:
       that gap is a different, much larger project.
 - [ ] A real user: no external service has been tested with this
       yet, and there is no payer proof -- the measured results are
-      on the built-in ledger and the three SDK examples.
+      on the built-in ledger and the five SDK examples.
 - [ ] Richer fault timing in the SDK: `ctx.query` models
       reachability, not latency; snapshot-after-every-handler is
       simple but not free (plain-data `copy_state` fast path cut the

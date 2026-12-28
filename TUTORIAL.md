@@ -48,7 +48,7 @@ time-machine --version
 Expected output of the last command:
 
 ```
-time-machine 0.2.0
+time-machine 0.3.0
 ```
 
 Installing is optional: every command below also works from the clone
@@ -392,19 +392,25 @@ How the SDK works, in short:
    against.
 
 Fixing this counter (idempotency keys + gossip repair) is
-`example_counter.py` -- run it and the other two examples:
+`example_counter.py` -- run it and the other four examples:
 
 ```bash
 python3 example_counter.py
 python3 example_kv.py
 python3 example_queue.py
+python3 example_election.py
+python3 example_inventory.py
 ```
 
 Each prints buggy vs fixed failure counts over 200 seeds (counter
 buggy 200/200, fixed 0/200; KV buggy 186/200 stale reads, fixed
-0/200; queue buggy 199/200 broke exactly-once, fixed 0/200). Read
-the fixed versions to see the patterns: idempotency keys, quorum
-write/read, leases with expiry reclaim.
+0/200; queue buggy 199/200 broke exactly-once, fixed 0/200;
+election buggy 75/200 had two leaders in one term, fixed 0/200;
+inventory buggy 197/200 oversold a 10-unit flash sale, fixed
+0/200 with avg 9.9 of 10 units still sold). Read the fixed
+versions to see the patterns: idempotency keys, quorum write/read,
+leases with expiry reclaim, one persisted vote per term, quorum
+slot reservation.
 
 Honest scope: this is single-process simulation of Python services
 written against this API -- your service must use `ctx` for time,
@@ -421,12 +427,12 @@ python3 -m unittest discover -p 'test_*.py'
 Expected ending (the time varies with your machine):
 
 ```
-Ran 209 tests in ...s
+Ran 235 tests in ...s
 
 OK
 ```
 
-209 tests cover determinism and replay, every fault, the history
+235 tests cover determinism and replay, every fault, the history
 and serializability checkers, profiles, intensities, node counts,
 the shrinker, hunt, parallel search, the SDK and its examples,
 hardening (invalid input is rejected cleanly, never a crash), and
