@@ -31,6 +31,23 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK example 4: leader election** (`example_election.py`,
+  `test_election.py`, suite 209 -> 222): 3/5 nodes, terms, vote
+  requests and heartbeats on SDK timers/messages under the full
+  fault model. Buggy election votes for anyone (no term check, no
+  memory of a vote already cast in the term), counts duplicated
+  vote replies, never steps down, and keeps term/role volatile
+  across crash -- measured 75/200 seeds with two leaders in one
+  term at 3 nodes, 64/100 at 5 nodes (leader without a distinct
+  majority in 5 of those). Fixed election is Raft-style: one vote
+  per term recorded in the disk snapshot before replying, monotonic
+  persisted terms, distinct-voter majority, step-down on a higher
+  term, and a leader lease that expires without majority heartbeat
+  acks -- 0/200 at 3 nodes, 0/100 at 5 nodes, with a leader present
+  at the end of every run checked (100/100 seeds). Invariant: at
+  most one leader per term, every leader voted in by a distinct
+  majority. Added to `pyproject.toml` py-modules, the CI examples
+  smoke test, and the README examples/files/run-it lists.
 - **TUTORIAL.md**: 10-step walkthrough for a new user -- clone and
   install, the Ram demo (1000, two payments of 700, balance -400),
   one buggy seed + exact replay, compare 100 (buggy 96/100, fixed
