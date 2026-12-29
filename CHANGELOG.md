@@ -9,6 +9,28 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK example 8: distributed rate limiter**
+  (`example_ratelimit.py`, `test_ratelimit.py`, suite 264 -> 281):
+  one hot API key, limit 20 admitted requests per window, 40
+  unique requests (+1 retry each, same request id) on a 3-node
+  limiter, full fault model. Buggy limiter checks a local counter
+  and syncs counts periodically (120ms), with no request-id
+  dedup and the counter memory-only -- measured 200/200 seeds
+  broke the limit (over-admitted in 200 seeds, same request
+  admitted twice in 200, avg 33.7 distinct requests admitted
+  against a limit of 20; first seed 0: 38 admitted). Fixed
+  limiter gathers admitted ids from a majority (majorities
+  intersect, so the union holds every majority-recorded
+  admission), records a new admission on a majority, persisted,
+  before answering, dedups retries by request id, and rejects
+  without recording when it cannot reach a majority -- 0/200
+  broke the limit, avg 20.0 distinct requests admitted (the
+  full limit used). A stray minority copy from an interrupted
+  record round can never become admission 21: a retry finding
+  one copy in a union already larger than the limit is
+  rejected, while two or more copies prove a majority-recorded
+  admission and still dedup; regression-tested.
+
 - **SDK example 7: transactional outbox / exactly-once saga**
   (`example_outbox.py`, `test_outbox.py`, suite 248 -> 264):
   16 orders (+1 retry each) on a 3-node order service, every
