@@ -9,6 +9,27 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK example 7: transactional outbox / exactly-once saga**
+  (`example_outbox.py`, `test_outbox.py`, suite 248 -> 264):
+  16 orders (+1 retry each) on a 3-node order service, every
+  confirmed order must be charged exactly once and emailed
+  exactly once, full fault model. Buggy saga saves the order
+  locally, confirms, then publishes to payment/email consumers
+  with no outbox and no consumer dedup, the pending publish a
+  memory-only timer -- measured 200/200 seeds broke exactly-once
+  (lost event in 197 seeds, double charge/email in 195, avg
+  9.5/15.9 confirmed orders completed; first seed 0). Fixed saga
+  records order + outbox event atomically, marks the event
+  committed on a majority before confirming (a minority rejects
+  without recording, and the relay verifies the majority commit
+  before delivering, so a rejected order is never charged
+  later), relays at-least-once until charge and email are each
+  recorded on a majority, and consumers dedup by event id
+  persisted in the disk snapshot -- 0/200 broke exactly-once,
+  avg 15.8/15.8 confirmed orders completed. A unit test caught
+  the first fixed draft recording on a minority before rejecting;
+  the commit-mark design above is the fix, regression-tested.
+
 - **SDK example 6: distributed lock with fencing token**
   (`example_lock.py`, `test_lock.py`, suite 235 -> 248): Kleppmann's
   classic lease problem -- 24 clients (+1 retry each) hold a 150ms
