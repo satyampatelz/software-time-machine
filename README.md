@@ -528,7 +528,7 @@ works exactly the same.
 ## Run it
 
 ```bash
-python3 cli.py --version                    # 0.3.0
+python3 cli.py --version                    # 0.4.0
 python3 cli.py compare --seeds 500          # buggy vs fixed (parallel)
 python3 cli.py compare --seeds 500 --nodes 5   # 5-node cluster (quorum 3)
 python3 cli.py compare --seeds 2000 --workers 4
@@ -694,6 +694,10 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
       0/10000), quarantine-memory fix, TUTORIAL.md, SDK snapshot
       fast path (~2.1x queue example), leader-election and
       inventory-oversell examples, 235 tests
+- [x] v0.4.0 release: distributed lock (fencing token),
+      transactional outbox, rate limiter, cache invalidation and
+      two-phase-commit examples -- ten SDK examples, every fixed
+      version 0/200, 317 tests
 
 Not done, stated plainly:
 
