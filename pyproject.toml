@@ -52,6 +52,7 @@ py-modules = [
     "example_lock",
     "example_outbox",
     "example_ratelimit",
+    "example_twopc",
     "example_queue",
     "history",
     "hunt",
