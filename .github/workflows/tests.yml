@@ -55,3 +55,4 @@ jobs:
           python example_lock.py
           python example_outbox.py
           python example_ratelimit.py
+          python example_cache.py
