@@ -9,6 +9,27 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK example 9: cache invalidation / stale price reads**
+  (`example_cache.py`, `test_cache.py`, suite 281 -> 300): one
+  product, 8 versioned price writes, 6 buyer sessions x 12 reads
+  on 3 nodes that are each a DB replica plus a cache, full fault
+  model. Buggy cache acks the write locally and fires async
+  invalidation at peers, applies updates unconditionally, and
+  reloads from its local DB replica on TTL expiry -- measured
+  194/200 seeds served a stale price (stale read in 194 seeds,
+  session price regression in 152, avg 69.7/72 reads served;
+  first seed 0: buyer charged price 100 after v1 price 125 was
+  acked). Fixed cache versions every value, records a write on
+  a majority (persisted, monotonic -- older versions never
+  regress a replica) before acking, quorum-reads the newest
+  version before serving, read-repairs stale replicas, and
+  refuses reads/writes without a majority instead of serving
+  the cache on faith -- 0/200 served stale, avg 63.8/72 reads
+  served and 6.7/8 writes acked. Stated limit: a write rejected
+  after reaching only a minority may later become visible via a
+  quorum read; versions never regress and no acked write is
+  ever hidden.
+
 - **SDK example 8: distributed rate limiter**
   (`example_ratelimit.py`, `test_ratelimit.py`, suite 264 -> 281):
   one hot API key, limit 20 admitted requests per window, 40

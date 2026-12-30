@@ -433,9 +433,9 @@ corruption -- buggy breaks a rule in 260/500 seeds, almost all of
 them history violations (254/500): a single stale replica answering
 a balance read is enough, no dramatic fault required.
 
-## SDK examples, 200 seeds each (added 2026-12-28; lock, outbox and rate-limiter examples after v0.3.0)
+## SDK examples, 200 seeds each (added 2026-12-28; lock, outbox, rate-limiter and cache examples after v0.3.0)
 
-Eight runnable services written against the SDK, buggy vs fixed,
+Nine runnable services written against the SDK, buggy vs fixed,
 full fault model (delay/drop/duplicate/partition/pause/crash),
 200 seeds each unless stated:
 
@@ -448,6 +448,7 @@ python3 example_inventory.py
 python3 example_lock.py
 python3 example_outbox.py
 python3 example_ratelimit.py
+python3 example_cache.py
 ```
 
 | example | invariant | buggy broke it | fixed broke it |
@@ -460,6 +461,7 @@ python3 example_ratelimit.py
 | distributed lock | no stale holder overwrites a newer write (fencing order) | 195/200 (24 clients, 150ms lease, work 50-190ms; avg 19.2 writes accepted) | **0/200** (avg 10.0 writes accepted) |
 | transactional outbox | every confirmed order charged + emailed exactly once, no phantom effect | 200/200 (16 orders + retries; lost event 197, double charge/email 195; avg 9.5/15.9 confirmed orders completed) | **0/200** (avg 15.8/15.8 confirmed orders completed) |
 | rate limiter | <= 20 distinct requests admitted per key/window, no request id admitted twice | 200/200 (limit 20, 40 requests + retries; over-admitted in 200, same request twice in 200; avg 33.7 distinct admitted) | **0/200** (avg 20.0 distinct admitted) |
+| cache invalidation | no read older than a write acked before it started; no session price regression | 194/200 (8 price writes, 72 reads; stale read in 194, session regression in 152; avg 69.7/72 reads served) | **0/200** (avg 63.8/72 reads served, avg 6.7/8 writes acked) |
 
 Fixed-mode liveness is part of the claim, not an afterthought:
 election had a leader present at the end of every run checked
@@ -467,6 +469,8 @@ election had a leader present at the end of every run checked
 the fenced lock still accepted avg 10.0 writes per run, and the
 outbox saga completed avg 15.8 of 15.8 confirmed orders, and the
 rate limiter admitted avg 20.0 distinct requests against a limit
-of 20 -- safety was not bought by refusing to work. The full
-suite at v0.3.0 is 235 tests; with the lock, outbox and
-rate-limiter examples it is 281 tests.
+of 20, and the versioned cache still served avg 63.8 of 72 reads
+(the rest honestly refused without a quorum instead of serving a
+stale price) -- safety was not bought by refusing to work. The
+full suite at v0.3.0 is 235 tests; with the lock, outbox,
+rate-limiter and cache examples it is 300 tests.
