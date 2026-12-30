@@ -354,7 +354,7 @@ deepcopy-dominated (~80% of its profile) to ~2.1x faster end-to-end
 seeds 1.29s -> 1.10s, ~1.2x; shared VM, ratios are the claim).
 Example numbers and hunt results are unchanged.
 
-Nine runnable examples, buggy vs fixed, measured over 200 seeds each
+Ten runnable examples, buggy vs fixed, measured over 200 seeds each
 under the full fault model:
 
 ```
@@ -454,6 +454,23 @@ fixed:   0/200 seeds served a stale price  (versioned values,
                                             than serve stale; avg
                                             63.8/72 reads served,
                                             avg 6.7/8 writes acked)
+
+python3 example_twopc.py
+buggy: 200/200 seeds broke atomicity       (16 transfers + retries,
+                                            debit-then-credit, no
+                                            prepare/log/dedup;
+                                            partial transfer in 200
+                                            seeds, applied twice in
+                                            200, money total wrong
+                                            in 200; avg 15.9/16
+                                            transfers committed)
+fixed:   0/200 seeds broke atomicity       (2PC: persisted prepare
+                                            votes, majority-logged
+                                            decision before apply,
+                                            txn-id dedup, recovery
+                                            re-drives decisions;
+                                            avg 15.7/16 transfers
+                                            committed)
 ```
 
 `hunt(...)` is the coverage-guided search for services: a corpus of
@@ -539,6 +556,7 @@ python3 example_lock.py                      # SDK: buggy vs fixed lock + fencin
 python3 example_outbox.py                    # SDK: buggy vs fixed transactional outbox
 python3 example_ratelimit.py                 # SDK: buggy vs fixed rate limiter
 python3 example_cache.py                     # SDK: buggy vs fixed cache invalidation
+python3 example_twopc.py                     # SDK: buggy vs fixed two-phase commit
 python3 -m unittest discover -p 'test_*.py' -v
 ```
 
@@ -576,7 +594,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    `example_counter.py` / `example_kv.py` / `example_queue.py` /
    `example_election.py` / `example_inventory.py` /
    `example_lock.py` / `example_outbox.py` /
-   `example_ratelimit.py` / `example_cache.py`
+   `example_ratelimit.py` / `example_cache.py` /
+   `example_twopc.py`
    -- buggy vs fixed services
    with measured failure rates.
 9. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
@@ -590,7 +609,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_copy_state.py`, `test_election.py`,
    `test_inventory.py`, `test_lock.py`,
    `test_outbox.py`, `test_ratelimit.py`,
-   `test_cache.py` -- 300 tests,
+   `test_cache.py`, `test_twopc.py` -- 317 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -684,7 +703,7 @@ Not done, stated plainly:
       that gap is a different, much larger project.
 - [ ] A real user: no external service has been tested with this
       yet, and there is no payer proof -- the measured results are
-      on the built-in ledger and the nine SDK examples.
+      on the built-in ledger and the ten SDK examples.
 - [ ] Richer fault timing in the SDK: `ctx.query` models
       reachability, not latency; snapshot-after-every-handler is
       simple but not free (plain-data `copy_state` fast path cut the

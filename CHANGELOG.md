@@ -9,6 +9,28 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK example 10: two-phase commit / atomic transfer across
+  shards** (`example_twopc.py`, `test_twopc.py`, suite 300 ->
+  317): 16 transfers (+1 retry each, same transaction id) from
+  shard A to shard B on 3 nodes that are each a coordinator
+  replica plus a replica of both shards, full fault model.
+  Buggy transfer debits A locally, broadcasts the debit, then
+  credits B from a memory-only timer, with no prepare, no
+  decision log, and no transaction-id dedup -- measured 200/200
+  seeds broke atomicity (partial transfer in 200 seeds, applied
+  twice in 200, money total wrong in 200; avg 15.9/16 transfers
+  told committed; first seed 0: replica total 6160 != 6000).
+  Fixed transfer is two-phase commit: persisted prepare votes
+  hold the debit amount, the commit/abort decision is
+  majority-logged (first decision wins per replica) before any
+  participant applies, applying moves both shards in one handler
+  deduped by transaction id, and a recovery tick re-adopts and
+  re-drives known decisions so a coordinator crashing
+  mid-commit is finished by a survivor -- 0/200 broke atomicity,
+  avg 15.7/16 transfers committed. Stated price: 2PC blocks
+  without a majority and prepared holds tie up shard A's
+  available balance until the decision lands.
+
 - **SDK example 9: cache invalidation / stale price reads**
   (`example_cache.py`, `test_cache.py`, suite 281 -> 300): one
   product, 8 versioned price writes, 6 buyer sessions x 12 reads
