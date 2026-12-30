@@ -354,7 +354,7 @@ deepcopy-dominated (~80% of its profile) to ~2.1x faster end-to-end
 seeds 1.29s -> 1.10s, ~1.2x; shared VM, ratios are the claim).
 Example numbers and hunt results are unchanged.
 
-Ten runnable examples, buggy vs fixed, measured over 200 seeds each
+Eleven runnable examples, buggy vs fixed, measured over 200 seeds each
 under the full fault model:
 
 ```
@@ -471,6 +471,22 @@ fixed:   0/200 seeds broke atomicity       (2PC: persisted prepare
                                             re-drives decisions;
                                             avg 15.7/16 transfers
                                             committed)
+
+python3 example_session.py
+buggy: 196/200 seeds accepted a revoked    (4 users, logout x2,
+       token                                24 legit + 24 stolen-
+                                            token requests; local
+                                            revocation list + async
+                                            broadcast lost/delayed,
+                                            old login resurrects;
+                                            avg 7.4/24 stolen-token
+                                            requests accepted)
+fixed:   0/200 seeds accepted a revoked    (epoch majority-recorded
+       token                                + persisted before ack,
+                                            quorum validate with
+                                            read-repair, minority
+                                            refuses; avg 18.8/24
+                                            legit requests accepted)
 ```
 
 `hunt(...)` is the coverage-guided search for services: a corpus of
@@ -557,6 +573,7 @@ python3 example_outbox.py                    # SDK: buggy vs fixed transactional
 python3 example_ratelimit.py                 # SDK: buggy vs fixed rate limiter
 python3 example_cache.py                     # SDK: buggy vs fixed cache invalidation
 python3 example_twopc.py                     # SDK: buggy vs fixed two-phase commit
+python3 example_session.py                   # SDK: buggy vs fixed session revocation
 python3 -m unittest discover -p 'test_*.py' -v
 ```
 
@@ -595,7 +612,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    `example_election.py` / `example_inventory.py` /
    `example_lock.py` / `example_outbox.py` /
    `example_ratelimit.py` / `example_cache.py` /
-   `example_twopc.py`
+   `example_twopc.py` / `example_session.py`
    -- buggy vs fixed services
    with measured failure rates.
 9. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
@@ -609,7 +626,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_copy_state.py`, `test_election.py`,
    `test_inventory.py`, `test_lock.py`,
    `test_outbox.py`, `test_ratelimit.py`,
-   `test_cache.py`, `test_twopc.py` -- 317 tests,
+   `test_cache.py`, `test_twopc.py`,
+   `test_session.py` -- 337 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -707,7 +725,7 @@ Not done, stated plainly:
       that gap is a different, much larger project.
 - [ ] A real user: no external service has been tested with this
       yet, and there is no payer proof -- the measured results are
-      on the built-in ledger and the ten SDK examples.
+      on the built-in ledger and the eleven SDK examples.
 - [ ] Richer fault timing in the SDK: `ctx.query` models
       reachability, not latency; snapshot-after-every-handler is
       simple but not free (plain-data `copy_state` fast path cut the

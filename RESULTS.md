@@ -433,9 +433,9 @@ corruption -- buggy breaks a rule in 260/500 seeds, almost all of
 them history violations (254/500): a single stale replica answering
 a balance read is enough, no dramatic fault required.
 
-## SDK examples, 200 seeds each (counter/KV/queue from the start; election + inventory at v0.3.0; lock, outbox, rate-limiter, cache and two-phase-commit at v0.4.0)
+## SDK examples, 200 seeds each (counter/KV/queue from the start; election + inventory at v0.3.0; lock, outbox, rate-limiter, cache and two-phase-commit at v0.4.0; session revocation unreleased)
 
-Ten runnable services written against the SDK, buggy vs fixed,
+Eleven runnable services written against the SDK, buggy vs fixed,
 full fault model (delay/drop/duplicate/partition/pause/crash),
 200 seeds each unless stated:
 
@@ -450,6 +450,7 @@ python3 example_outbox.py
 python3 example_ratelimit.py
 python3 example_cache.py
 python3 example_twopc.py
+python3 example_session.py
 ```
 
 | example | invariant | buggy broke it | fixed broke it |
@@ -464,6 +465,7 @@ python3 example_twopc.py
 | rate limiter | <= 20 distinct requests admitted per key/window, no request id admitted twice | 200/200 (limit 20, 40 requests + retries; over-admitted in 200, same request twice in 200; avg 33.7 distinct admitted) | **0/200** (avg 20.0 distinct admitted) |
 | cache invalidation | no read older than a write acked before it started; no session price regression | 194/200 (8 price writes, 72 reads; stale read in 194, session regression in 152; avg 69.7/72 reads served) | **0/200** (avg 63.8/72 reads served, avg 6.7/8 writes acked) |
 | two-phase commit | both shards exactly once or neither, money total conserved, committed applied on majority, aborted applied nowhere | 200/200 (16 transfers + retries; partial in 200, applied twice in 200, money total wrong in 200; avg 15.9/16 told committed) | **0/200** (avg 15.7/16 transfers committed) |
+| session revocation | no request accepted with token epoch older than a logout acked before it started | 196/200 (4 users, logout x2, 24 legit + 24 stolen-token requests; avg 7.4/24 stolen-token requests accepted, avg 7.3/8 logouts acked) | **0/200** (avg 18.8/24 legit requests accepted, avg 5.5/8 logouts acked; stolen tokens accepted only when the logout was never acked before the request) |
 
 Fixed-mode liveness is part of the claim, not an afterthought:
 election had a leader present at the end of every run checked
@@ -474,7 +476,8 @@ rate limiter admitted avg 20.0 distinct requests against a limit
 of 20, and the versioned cache still served avg 63.8 of 72 reads
 (the rest honestly refused without a quorum instead of serving a
 stale price), and two-phase commit still committed avg 15.7 of
-16 transfers -- safety was not bought by refusing to work. The
-full suite at v0.3.0 was 235 tests; at v0.4.0, with the lock,
-outbox, rate-limiter, cache and two-phase-commit examples, it is
-317 tests.
+16 transfers, and session revocation still accepted avg 18.8
+of 24 legit requests -- safety was not bought by refusing to
+work. The full suite at v0.3.0 was 235 tests; at v0.4.0, with
+the lock, outbox, rate-limiter, cache and two-phase-commit
+examples, it was 317 tests; with session revocation it is 337.

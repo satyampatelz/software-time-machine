@@ -7,6 +7,35 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ## [Unreleased]
 
+### Added
+
+- **SDK example 11: session token revocation / logout
+  everywhere** (`example_session.py`, `test_session.py`, suite
+  317 -> 337): 4 users log in (token epoch 1), revoke every
+  session (epoch 2), log in again, revoke again (epoch 3),
+  while an attacker retries stolen old-epoch tokens -- 24
+  legit + 24 stolen-token requests on 3 auth nodes, full fault
+  model. Buggy auth trusts stateless tokens against a local,
+  memory-only revocation list and broadcasts revocations
+  async (lost/delayed/partitioned broadcast = stolen token
+  keeps working; delayed old login/revoke rewinds the epoch
+  and resurrects tokens; crash forgets every logout) --
+  measured 196/200 seeds accepted a revoked token (avg 7.4/24
+  stolen-token requests accepted, avg 7.3/8 logouts acked;
+  first seed 0: epoch1 token accepted after logout to epoch2
+  was acked). Fixed auth majority-records the revocation
+  epoch (persisted, monotonic) before acking the logout,
+  majority-records issued sessions at login (superseded-epoch
+  login refused), and quorum-validates every protected
+  request with read-repair, refusing without a majority --
+  0/200 accepted a revoked token, avg 18.8/24 legit requests
+  accepted and 5.5/8 logouts acked. Stated price/limit:
+  minority partitions refuse legit requests and logouts
+  instead of trusting a local list; a minority-recorded
+  login/revoke may later surface in a quorum (revoke fails
+  closed; a rejected login may validate, never at an epoch
+  an acked revocation superseded).
+
 ## [0.4.0] - 2026-12-30
 
 Fourth release: five new SDK examples join counter, KV, queue,
