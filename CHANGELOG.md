@@ -7,6 +7,23 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+Fourth release: five new SDK examples join counter, KV, queue,
+leader election and inventory -- distributed lock with fencing
+token, transactional outbox, distributed rate limiter, cache
+invalidation, and two-phase commit -- for ten runnable buggy vs
+fixed services, each measured over 200 seeds under the full fault
+model. 317 tests, zero runtime dependencies. Headline measured
+results at release: lock buggy 195/200 stale-write seeds, fixed
+0/200; outbox buggy 200/200 broke exactly-once, fixed 0/200;
+rate limiter buggy 200/200 broke the limit (avg 33.7 distinct
+admitted against a limit of 20), fixed 0/200 (avg 20.0); cache
+buggy 194/200 served a stale price, fixed 0/200; two-phase
+commit buggy 200/200 broke atomicity, fixed 0/200. Every fixed
+example stays live (avg writes/orders/admissions/reads/transfers
+in RESULTS.md) -- safety was not bought by refusing to work.
+
 ### Added
 
 - **SDK example 10: two-phase commit / atomic transfer across

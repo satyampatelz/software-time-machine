@@ -433,7 +433,7 @@ corruption -- buggy breaks a rule in 260/500 seeds, almost all of
 them history violations (254/500): a single stale replica answering
 a balance read is enough, no dramatic fault required.
 
-## SDK examples, 200 seeds each (added 2026-12-28; lock, outbox, rate-limiter, cache and two-phase-commit examples after v0.3.0)
+## SDK examples, 200 seeds each (counter/KV/queue from the start; election + inventory at v0.3.0; lock, outbox, rate-limiter, cache and two-phase-commit at v0.4.0)
 
 Ten runnable services written against the SDK, buggy vs fixed,
 full fault model (delay/drop/duplicate/partition/pause/crash),
@@ -475,6 +475,6 @@ of 20, and the versioned cache still served avg 63.8 of 72 reads
 (the rest honestly refused without a quorum instead of serving a
 stale price), and two-phase commit still committed avg 15.7 of
 16 transfers -- safety was not bought by refusing to work. The
-full suite at v0.3.0 is 235 tests; with the lock, outbox,
-rate-limiter, cache and two-phase-commit examples it is 317
-tests.
+full suite at v0.3.0 was 235 tests; at v0.4.0, with the lock,
+outbox, rate-limiter, cache and two-phase-commit examples, it is
+317 tests.
