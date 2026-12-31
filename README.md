@@ -487,6 +487,23 @@ fixed:   0/200 seeds accepted a revoked    (epoch majority-recorded
                                             read-repair, minority
                                             refuses; avg 18.8/24
                                             legit requests accepted)
+
+python3 example_saga.py
+buggy: 200/200 seeds broke saga atomicity  (12 trip bookings +
+                                            retries: flight ->
+                                            hotel -> charge, hotel
+                                            sold out / card declined
+                                            on half; timer steps,
+                                            no saga log/dedup;
+                                            orphan/partial in 88
+                                            seeds, effect twice in
+                                            200)
+fixed:   0/200 seeds broke saga atomicity  (majority-persisted saga
+                                            log, idempotent steps +
+                                            reverse compensations,
+                                            recovery re-drives;
+                                            avg 11.8/12 sagas
+                                            finished, 5.9 booked)
 ```
 
 `hunt(...)` is the coverage-guided search for services: a corpus of
@@ -574,6 +591,7 @@ python3 example_ratelimit.py                 # SDK: buggy vs fixed rate limiter
 python3 example_cache.py                     # SDK: buggy vs fixed cache invalidation
 python3 example_twopc.py                     # SDK: buggy vs fixed two-phase commit
 python3 example_session.py                   # SDK: buggy vs fixed session revocation
+python3 example_saga.py                      # SDK: buggy vs fixed saga compensation
 python3 -m unittest discover -p 'test_*.py' -v
 ```
 
@@ -612,7 +630,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    `example_election.py` / `example_inventory.py` /
    `example_lock.py` / `example_outbox.py` /
    `example_ratelimit.py` / `example_cache.py` /
-   `example_twopc.py` / `example_session.py`
+   `example_twopc.py` / `example_session.py` /
+   `example_saga.py`
    -- buggy vs fixed services
    with measured failure rates.
 9. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
@@ -627,7 +646,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_inventory.py`, `test_lock.py`,
    `test_outbox.py`, `test_ratelimit.py`,
    `test_cache.py`, `test_twopc.py`,
-   `test_session.py` -- 337 tests,
+   `test_session.py`, `test_saga.py` -- 356 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -725,7 +744,7 @@ Not done, stated plainly:
       that gap is a different, much larger project.
 - [ ] A real user: no external service has been tested with this
       yet, and there is no payer proof -- the measured results are
-      on the built-in ledger and the eleven SDK examples.
+      on the built-in ledger and the twelve SDK examples.
 - [ ] Richer fault timing in the SDK: `ctx.query` models
       reachability, not latency; snapshot-after-every-handler is
       simple but not free (plain-data `copy_state` fast path cut the

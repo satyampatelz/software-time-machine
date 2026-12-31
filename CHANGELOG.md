@@ -9,6 +9,31 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK example 12: saga compensation / trip booking**
+  (`example_saga.py`, `test_saga.py`, suite 337 -> 356): 12 trip
+  bookings (+1 retry each, same saga id), flight -> hotel ->
+  charge, with the hotel sold out or the card declined on half
+  the trips, 3 nodes, full fault model. Buggy saga runs steps
+  and compensations from memory-only timers with no saga log
+  and no idempotency (crash mid-saga loses the refund/cancel,
+  retry re-books and re-charges, duplicated compensation
+  refunds twice) -- measured 200/200 seeds broke saga
+  atomicity (orphan/partial in 88 seeds, an effect applied
+  twice in 200; first seed 0: trip-0 flight/hotel/charge each
+  applied twice). Fixed saga majority-persists every step
+  outcome and the booked/compensate decision (first decision
+  wins) before acking, applies steps and reverse
+  compensations idempotently by saga id, and a recovery tick
+  re-drives unfinished sagas from the log -- 0/200 broke
+  atomicity, avg 11.8/12 sagas finished (5.9 booked, the rest
+  compensated exactly once). Stated price: compensation is
+  not rollback (a charge and refund may both be visible), and
+  a minority partition cannot book trips. Testing caught one
+  fixed-mode bug: a replica holding a flight effect without
+  its outcome record was treated as terminal and never
+  cancelled it (seed 79) -- recovery now compensates
+  effect-known steps too, regression-tested.
+
 - **SDK example 11: session token revocation / logout
   everywhere** (`example_session.py`, `test_session.py`, suite
   317 -> 337): 4 users log in (token epoch 1), revoke every

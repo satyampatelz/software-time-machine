@@ -433,9 +433,9 @@ corruption -- buggy breaks a rule in 260/500 seeds, almost all of
 them history violations (254/500): a single stale replica answering
 a balance read is enough, no dramatic fault required.
 
-## SDK examples, 200 seeds each (counter/KV/queue from the start; election + inventory at v0.3.0; lock, outbox, rate-limiter, cache and two-phase-commit at v0.4.0; session revocation unreleased)
+## SDK examples, 200 seeds each (counter/KV/queue from the start; election + inventory at v0.3.0; lock, outbox, rate-limiter, cache and two-phase-commit at v0.4.0; session revocation and saga compensation unreleased)
 
-Eleven runnable services written against the SDK, buggy vs fixed,
+Twelve runnable services written against the SDK, buggy vs fixed,
 full fault model (delay/drop/duplicate/partition/pause/crash),
 200 seeds each unless stated:
 
@@ -451,6 +451,7 @@ python3 example_ratelimit.py
 python3 example_cache.py
 python3 example_twopc.py
 python3 example_session.py
+python3 example_saga.py
 ```
 
 | example | invariant | buggy broke it | fixed broke it |
@@ -466,6 +467,7 @@ python3 example_session.py
 | cache invalidation | no read older than a write acked before it started; no session price regression | 194/200 (8 price writes, 72 reads; stale read in 194, session regression in 152; avg 69.7/72 reads served) | **0/200** (avg 63.8/72 reads served, avg 6.7/8 writes acked) |
 | two-phase commit | both shards exactly once or neither, money total conserved, committed applied on majority, aborted applied nowhere | 200/200 (16 transfers + retries; partial in 200, applied twice in 200, money total wrong in 200; avg 15.9/16 told committed) | **0/200** (avg 15.7/16 transfers committed) |
 | session revocation | no request accepted with token epoch older than a logout acked before it started | 196/200 (4 users, logout x2, 24 legit + 24 stolen-token requests; avg 7.4/24 stolen-token requests accepted, avg 7.3/8 logouts acked) | **0/200** (avg 18.8/24 legit requests accepted, avg 5.5/8 logouts acked; stolen tokens accepted only when the logout was never acked before the request) |
+| saga compensation | final state fully booked (flight+hotel+charge once) or fully compensated (refund/cancels exactly once), no orphan/double | 200/200 (12 trips + retries, hotel sold out / card declined on half; orphan/partial in 88, effect twice in 200) | **0/200** (avg 11.8/12 sagas finished, 5.9 booked) |
 
 Fixed-mode liveness is part of the claim, not an afterthought:
 election had a leader present at the end of every run checked
@@ -477,7 +479,9 @@ of 20, and the versioned cache still served avg 63.8 of 72 reads
 (the rest honestly refused without a quorum instead of serving a
 stale price), and two-phase commit still committed avg 15.7 of
 16 transfers, and session revocation still accepted avg 18.8
-of 24 legit requests -- safety was not bought by refusing to
-work. The full suite at v0.3.0 was 235 tests; at v0.4.0, with
+of 24 legit requests, and the saga still finished avg 11.8 of
+12 trips (5.9 booked, the rest compensated) -- safety was not
+bought by refusing to work. The full suite at v0.3.0 was 235 tests; at v0.4.0, with
 the lock, outbox, rate-limiter, cache and two-phase-commit
-examples, it was 317 tests; with session revocation it is 337.
+examples, it was 317 tests; with session revocation it was 337;
+with saga compensation it is 356.
