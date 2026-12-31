@@ -504,6 +504,26 @@ fixed:   0/200 seeds broke saga atomicity  (majority-persisted saga
                                             recovery re-drives;
                                             avg 11.8/12 sagas
                                             finished, 5.9 booked)
+
+python3 example_breaker.py
+buggy: 200/200 seeds broke breaker safety  (36 requests + 2
+                                            retries each, downstream
+                                            down t=400-1750ms; local
+                                            failure counts, no dedup,
+                                            all nodes probe half-open
+                                            at once; overload in 200
+                                            seeds, executed twice in
+                                            200, multiple probes in
+                                            200; avg worst window
+                                            20.1/12 calls)
+fixed:   0/200 seeds broke breaker safety  (majority-recorded
+                                            breaker epochs, single
+                                            fenced half-open probe,
+                                            retry budget + request-id
+                                            dedup, fail-fast open;
+                                            avg worst window 7.0/12,
+                                            avg 10.5/12 post-recovery
+                                            requests succeeded)
 ```
 
 `hunt(...)` is the coverage-guided search for services: a corpus of
@@ -592,6 +612,7 @@ python3 example_cache.py                     # SDK: buggy vs fixed cache invalid
 python3 example_twopc.py                     # SDK: buggy vs fixed two-phase commit
 python3 example_session.py                   # SDK: buggy vs fixed session revocation
 python3 example_saga.py                      # SDK: buggy vs fixed saga compensation
+python3 example_breaker.py                   # SDK: buggy vs fixed circuit breaker
 python3 -m unittest discover -p 'test_*.py' -v
 ```
 
@@ -631,7 +652,7 @@ self-payment) are rejected before they reach the ledger in both modes.
    `example_lock.py` / `example_outbox.py` /
    `example_ratelimit.py` / `example_cache.py` /
    `example_twopc.py` / `example_session.py` /
-   `example_saga.py`
+   `example_saga.py` / `example_breaker.py`
    -- buggy vs fixed services
    with measured failure rates.
 9. `simulator.py`, `payment.py`, `checker.py`, `demo.py` -- the original
@@ -646,7 +667,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_inventory.py`, `test_lock.py`,
    `test_outbox.py`, `test_ratelimit.py`,
    `test_cache.py`, `test_twopc.py`,
-   `test_session.py`, `test_saga.py` -- 356 tests,
+   `test_session.py`, `test_saga.py`,
+   `test_breaker.py` -- 375 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment
@@ -744,7 +766,7 @@ Not done, stated plainly:
       that gap is a different, much larger project.
 - [ ] A real user: no external service has been tested with this
       yet, and there is no payer proof -- the measured results are
-      on the built-in ledger and the twelve SDK examples.
+      on the built-in ledger and the thirteen SDK examples.
 - [ ] Richer fault timing in the SDK: `ctx.query` models
       reachability, not latency; snapshot-after-every-handler is
       simple but not free (plain-data `copy_state` fast path cut the

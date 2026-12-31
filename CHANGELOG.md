@@ -9,6 +9,32 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ### Added
 
+- **SDK example 13: circuit breaker + retry storm**
+  (`example_breaker.py`, `test_breaker.py`, suite 356 -> 375):
+  36 client requests (+2 retries each, same request id)
+  through 3 gateways to a downstream that is down
+  t=400-1750ms, budget 12 downstream calls per 500ms window,
+  full fault model. Buggy breaker keeps a local, memory-only
+  failure count with no request-id dedup, and a failed
+  half-open probe merely counts as one failure and closes it
+  again, so all gateways probe at once and retries multiply
+  load on the sick downstream -- measured 200/200 seeds broke
+  breaker safety (overload in 200, a request executed twice
+  in 200, multiple probes in one epoch in 200; avg 86.5
+  downstream calls, avg worst window 20.1/12; first seed 0:
+  14 calls in window 0). Fixed breaker majority-records
+  breaker epochs (persisted, first transition wins), claims
+  the single half-open probe as an epoch-fenced lease,
+  reserves each downstream call against the window retry
+  budget on a majority deduped by request id, and fails fast
+  while open / probe-claimed / budget-spent / no-quorum --
+  0/200 broke safety, avg 21.2 downstream calls, avg worst
+  window 7.0/12, avg 10.5/12 post-recovery requests
+  succeeded (liveness). Stated price: fail-fast rejects some
+  requests the downstream might have answered, a minority
+  partition cannot call downstream, and recovery waits for
+  the single probe.
+
 - **SDK example 12: saga compensation / trip booking**
   (`example_saga.py`, `test_saga.py`, suite 337 -> 356): 12 trip
   bookings (+1 retry each, same saga id), flight -> hotel ->
