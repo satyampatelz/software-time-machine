@@ -58,3 +58,4 @@ jobs:
           python example_cache.py
           python example_twopc.py
           python example_session.py
+          python example_saga.py
