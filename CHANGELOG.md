@@ -7,6 +7,22 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
+Fifth release: three new SDK examples join the ten at v0.4.0 --
+session token revocation, saga compensation, and circuit breaker
+with retry storm -- for thirteen runnable buggy vs fixed services,
+each measured over 200 seeds under the full fault model. Buggy
+session revocation accepted a stolen token after an acked logout
+in 196/200 seeds, buggy saga broke atomicity in 200/200, and the
+buggy circuit breaker broke breaker safety in 200/200 (avg 86.5
+downstream calls against a 12-per-window budget); every fixed
+version broke its invariant in 0/200 and stayed live (avg 18.8/24
+legit requests accepted, avg 11.8/12 sagas finished, avg 10.5/12
+post-recovery requests succeeded). Suite: 375 tests. Testing
+caught one fixed-mode saga bug (seed 79, effect without outcome
+record never cancelled), fixed and regression-tested.
+
 ### Added
 
 - **SDK example 13: circuit breaker + retry storm**

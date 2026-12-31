@@ -433,7 +433,7 @@ corruption -- buggy breaks a rule in 260/500 seeds, almost all of
 them history violations (254/500): a single stale replica answering
 a balance read is enough, no dramatic fault required.
 
-## SDK examples, 200 seeds each (counter/KV/queue from the start; election + inventory at v0.3.0; lock, outbox, rate-limiter, cache and two-phase-commit at v0.4.0; session revocation, saga compensation and circuit breaker unreleased)
+## SDK examples, 200 seeds each (counter/KV/queue from the start; election + inventory at v0.3.0; lock, outbox, rate-limiter, cache and two-phase-commit at v0.4.0; session revocation, saga compensation and circuit breaker at v0.5.0)
 
 Thirteen runnable services written against the SDK, buggy vs fixed,
 full fault model (delay/drop/duplicate/partition/pause/crash),
@@ -487,5 +487,6 @@ breaker still let avg 10.5 of 12 post-recovery requests succeed
 -- safety was not bought by refusing to work. The full suite at v0.3.0 was 235 tests; at v0.4.0, with
 the lock, outbox, rate-limiter, cache and two-phase-commit
 examples, it was 317 tests; with session revocation it was 337;
-with saga compensation it was 356; with the circuit breaker
-it is 375.
+with saga compensation it was 356; at v0.5.0, with session
+revocation, saga compensation and the circuit breaker, it is
+375 tests.
