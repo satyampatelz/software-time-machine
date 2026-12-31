@@ -52,6 +52,7 @@ py-modules = [
     "example_lock",
     "example_outbox",
     "example_ratelimit",
+    "example_breaker",
     "example_saga",
     "example_session",
     "example_twopc",
