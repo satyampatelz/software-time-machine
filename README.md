@@ -354,7 +354,7 @@ deepcopy-dominated (~80% of its profile) to ~2.1x faster end-to-end
 seeds 1.29s -> 1.10s, ~1.2x; shared VM, ratios are the claim).
 Example numbers and hunt results are unchanged.
 
-Eleven runnable examples, buggy vs fixed, measured over 200 seeds each
+Thirteen runnable examples, buggy vs fixed, measured over 200 seeds each
 under the full fault model:
 
 ```
@@ -581,7 +581,7 @@ works exactly the same.
 ## Run it
 
 ```bash
-python3 cli.py --version                    # 0.4.0
+python3 cli.py --version                    # 0.5.0
 python3 cli.py compare --seeds 500          # buggy vs fixed (parallel)
 python3 cli.py compare --seeds 500 --nodes 5   # 5-node cluster (quorum 3)
 python3 cli.py compare --seeds 2000 --workers 4
@@ -757,6 +757,9 @@ DST — is in [ARCHITECTURE.md](ARCHITECTURE.md). Contributing rules
       transactional outbox, rate limiter, cache invalidation and
       two-phase-commit examples -- ten SDK examples, every fixed
       version 0/200, 317 tests
+- [x] v0.5.0 release: session revocation, saga compensation and
+      circuit-breaker examples -- thirteen SDK examples, every
+      fixed version 0/200, 375 tests
 
 Not done, stated plainly:
 

@@ -48,7 +48,7 @@ time-machine --version
 Expected output of the last command:
 
 ```
-time-machine 0.4.0
+time-machine 0.5.0
 ```
 
 Installing is optional: every command below also works from the clone
@@ -392,7 +392,7 @@ How the SDK works, in short:
    against.
 
 Fixing this counter (idempotency keys + gossip repair) is
-`example_counter.py` -- run it and the other nine examples:
+`example_counter.py` -- run it and the other twelve examples:
 
 ```bash
 python3 example_counter.py
@@ -405,6 +405,9 @@ python3 example_outbox.py
 python3 example_ratelimit.py
 python3 example_cache.py
 python3 example_twopc.py
+python3 example_session.py
+python3 example_saga.py
+python3 example_breaker.py
 ```
 
 Each prints buggy vs fixed failure counts over 200 seeds (counter
@@ -417,12 +420,18 @@ stale-holder overwrites, fixed 0/200; outbox buggy 200/200 broke
 exactly-once, fixed 0/200; rate limiter buggy 200/200 broke the
 limit of 20 (avg 33.7 admitted), fixed 0/200 (avg 20.0); cache
 buggy 194/200 served a stale price, fixed 0/200; two-phase commit
-buggy 200/200 broke atomicity, fixed 0/200). Read the fixed
+buggy 200/200 broke atomicity, fixed 0/200; session revocation
+buggy 196/200 accepted a revoked token, fixed 0/200; saga
+compensation buggy 200/200 broke atomicity, fixed 0/200; circuit
+breaker buggy 200/200 broke breaker safety (avg 86.5 downstream
+calls), fixed 0/200). Read the fixed
 versions to see the patterns: idempotency keys, quorum write/read,
 leases with expiry reclaim, one persisted vote per term, quorum
 slot reservation, fencing tokens, atomic outbox + consumer dedup,
-quorum admission, versioned values + read-repair, and a
-majority-logged commit decision.
+quorum admission, versioned values + read-repair, a
+majority-logged commit decision, quorum revocation epochs,
+majority-persisted saga log with idempotent compensation, and
+majority-recorded breaker epochs with a single fenced probe.
 
 Honest scope: this is single-process simulation of Python services
 written against this API -- your service must use `ctx` for time,
@@ -439,12 +448,12 @@ python3 -m unittest discover -p 'test_*.py'
 Expected ending (the time varies with your machine):
 
 ```
-Ran 317 tests in ...s
+Ran 375 tests in ...s
 
 OK
 ```
 
-317 tests cover determinism and replay, every fault, the history
+375 tests cover determinism and replay, every fault, the history
 and serializability checkers, profiles, intensities, node counts,
 the shrinker, hunt, parallel search, the SDK and its examples,
 hardening (invalid input is rejected cleanly, never a crash), and
