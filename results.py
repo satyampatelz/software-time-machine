@@ -184,8 +184,8 @@ def format_breakdown(result: dict) -> str:
             continue
         lines.append(
             f"{cls:<32} {row['seeds']:>6} "
-            f"{100 * row['seeds'] / total:>7.1f}% "
-            f"{100 * row['seeds'] / failures:>9.1f}% "
+            f"{100 * row['seeds'] / total if total else 0:>7.1f}% "
+            f"{100 * row['seeds'] / failures if failures else 0:>9.1f}% "
             f"{row['instances']:>10} {row['first_seed']:>11}")
     lines.append("")
     lines.append("Note: one seed can break several classes, so class "

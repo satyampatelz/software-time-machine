@@ -88,6 +88,18 @@ class BreakdownRunTests(unittest.TestCase):
         text = format_breakdown(result)
         self.assertIn("failing seeds: 0/10", text)
 
+    def test_format_survives_inconsistent_zero_failure_rows(self) -> None:
+        # Hand-built / merged results can carry class rows with a zero
+        # failure total; formatting must not divide by zero.
+        result = aggregate([
+            {"seed": 1, "ok": True, "classes": ["convergence"],
+             "history_bad": False, "events": 5},
+        ])
+        result.update({"mode": "buggy", "payments": 40, "workers": 1})
+        text = format_breakdown(result)
+        self.assertIn("convergence", text)
+        self.assertIn("failing seeds: 0/1", text)
+
     def test_validation(self) -> None:
         with self.assertRaises(ValueError):
             breakdown(-1)
