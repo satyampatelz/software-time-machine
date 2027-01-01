@@ -3,7 +3,8 @@
 import unittest
 
 from cluster import Cluster
-from parallel import bench, default_worker_counts, evaluate_seeds
+from parallel import (bench, compare_modes, default_worker_counts,
+                      evaluate_seeds)
 
 
 def aggregate_without_workers(result: dict) -> dict:
@@ -62,6 +63,25 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(counts[0], 1)
         self.assertEqual(counts[-1], os.cpu_count() or 1)
         self.assertEqual(counts, sorted(set(counts)))
+
+
+    def test_invalid_workers_and_payments_raise_value_error(self) -> None:
+        for bad_workers in (0, -1, 1.5, True):
+            with self.assertRaises(ValueError):
+                evaluate_seeds(range(2), "fixed", workers=bad_workers)
+        for bad_payments in (-1, 2.5, True):
+            with self.assertRaises(ValueError):
+                evaluate_seeds(range(2), "fixed", payments=bad_payments,
+                               workers=1)
+
+    def test_invalid_seed_and_worker_counts_raise_value_error(self) -> None:
+        for bad in (-1, 2.5, True):
+            with self.assertRaises(ValueError):
+                compare_modes(bad)
+            with self.assertRaises(ValueError):
+                bench(seeds=bad)
+        with self.assertRaises(ValueError):
+            bench(seeds=1, worker_counts=[1, True])
 
 
 if __name__ == "__main__":

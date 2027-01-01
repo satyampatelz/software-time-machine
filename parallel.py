@@ -64,8 +64,13 @@ def evaluate_seeds(seeds, mode: str, payments: int = 40,
     seed_list = list(seeds)
     validate_profile(profile)
     validate_intensity(intensity)
-    if workers is not None and workers < 1:
-        raise ValueError(f"workers must be >= 1, got {workers}")
+    if not isinstance(payments, int) or isinstance(payments, bool) \
+            or payments < 0:
+        raise ValueError(f"payments must be an integer >= 0, got {payments!r}")
+    if workers is not None and (not isinstance(workers, int)
+                                 or isinstance(workers, bool)
+                                 or workers < 1):
+        raise ValueError(f"workers must be an integer >= 1, got {workers!r}")
     if workers is None:
         workers = os.cpu_count() or 1
     workers = max(1, min(workers, len(seed_list) or 1))
@@ -114,8 +119,8 @@ def compare_modes(seeds: int, payments: int = 40,
                   profile: str = "uniform",
                   intensity: str = "normal") -> dict[str, dict]:
     """Buggy vs fixed over seeds 0..seeds-1, aggregated deterministically."""
-    if seeds < 0:
-        raise ValueError(f"seeds must be >= 0, got {seeds}")
+    if not isinstance(seeds, int) or isinstance(seeds, bool) or seeds < 0:
+        raise ValueError(f"seeds must be an integer >= 0, got {seeds!r}")
     return {mode: evaluate_seeds(range(seeds), mode, payments,
                                      workers, nodes=nodes,
                                      profile=profile,
@@ -142,11 +147,12 @@ def bench(seeds: int = 100, payments: int = 40,
     each worker count. Pool startup is included in parallel timings --
     that is the honest cost a user pays. Failure counts are returned
     per row so callers can verify every row did the same work."""
-    if seeds < 0:
-        raise ValueError(f"seeds must be >= 0, got {seeds}")
+    if not isinstance(seeds, int) or isinstance(seeds, bool) or seeds < 0:
+        raise ValueError(f"seeds must be an integer >= 0, got {seeds!r}")
     if worker_counts is None:
         worker_counts = default_worker_counts()
-    if any(w < 1 for w in worker_counts):
+    if any(not isinstance(w, int) or isinstance(w, bool) or w < 1
+           for w in worker_counts):
         raise ValueError(
             f"worker counts must each be >= 1, got {worker_counts}")
     rows = []
