@@ -24,6 +24,10 @@ class PaymentSystem:
         return sum(self.balances.values())
 
     def authorize(self, payment_id: str, sender: str, receiver: str, amount: int) -> str:
+        # Money is integer units here: a float (10.5) or bool (True == 1)
+        # must not silently settle as a fractional / one-unit payment.
+        if not isinstance(amount, int) or isinstance(amount, bool):
+            return f"rejected (amount must be an integer, got {amount!r})"
         if amount <= 0:
             return f"rejected (amount must be positive, got {amount})"
         if sender not in self.balances or receiver not in self.balances:

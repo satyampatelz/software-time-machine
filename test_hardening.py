@@ -146,6 +146,16 @@ class ClusterEdgeTests(unittest.TestCase):
                 self.assertTrue(answer.startswith("rejected"), answer)
             self.assertEqual(system.balances, {"ram": 1000, "asha": 0})
 
+    def test_single_node_payment_system_rejects_non_integer_amounts(self) -> None:
+        # Floats would create fractional money and True would settle as
+        # 1 unit; both are rejected with balances untouched.
+        for fixed in (False, True):
+            system = PaymentSystem({"ram": 1000, "asha": 0}, fixed=fixed)
+            for amount in (10.5, True, "100", None):
+                answer = system.authorize("p", "ram", "asha", amount)
+                self.assertTrue(answer.startswith("rejected"), answer)
+            self.assertEqual(system.balances, {"ram": 1000, "asha": 0})
+
 
 class SdkEdgeTests(unittest.TestCase):
     def test_empty_workload(self) -> None:
