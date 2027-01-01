@@ -35,6 +35,8 @@ class Simulator:
         self.trace: list[str] = []
 
     def schedule(self, at: int, name: str, action: Callable[[], str]) -> None:
+        if not isinstance(at, int) or isinstance(at, bool) or at < 0:
+            raise ValueError(f"event time must be an integer >= 0, got {at!r}")
         # Events at the same virtual time run in a seed-shuffled order.
         # That shuffle is how rare race conditions get explored.
         seq = self.rng.randrange(1_000_000)
