@@ -14,6 +14,21 @@ def first_failing_seed(limit: int = 100) -> int:
 
 
 class ShrinkTests(unittest.TestCase):
+    def test_invalid_mode_and_payments_raise_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            shrink(0, "sometimes")
+        for bad in (-1, 2.5, True):
+            with self.assertRaises(ValueError):
+                shrink(0, "buggy", payments=bad)
+            with self.assertRaises(ValueError):
+                shrink(0, "buggy", payments=bad, workload=[])
+
+    def test_empty_explicit_workload_has_nothing_to_shrink(self) -> None:
+        result = shrink(0, "buggy", workload=[])
+        self.assertFalse(result["shrunk"])
+        self.assertEqual(result["original_size"], 0)
+        self.assertEqual(result["shrunk_size"], 0)
+
     def test_shrinker_reduces_a_failing_workload(self) -> None:
         seed = first_failing_seed()
         result = shrink(seed, "buggy", payments=40)

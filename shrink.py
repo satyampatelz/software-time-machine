@@ -45,6 +45,13 @@ def shrink(seed: int, mode: str, payments: int = 40,
     """
     validate_profile(profile)
     validate_intensity(intensity)
+    if mode not in ("buggy", "fixed"):
+        raise ValueError(f"mode must be 'buggy' or 'fixed', got {mode!r}")
+    # Validate payments even with an explicit workload: a negative or
+    # fractional count is a caller bug, not a label to carry silently.
+    if not isinstance(payments, int) or isinstance(payments, bool) \
+            or payments < 0:
+        raise ValueError(f"payments must be an integer >= 0, got {payments!r}")
     original = (list(workload) if workload is not None
                 else generate_workload(seed, payments, nodes=nodes,
                                        profile=profile))
