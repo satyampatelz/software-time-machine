@@ -18,7 +18,16 @@ class InvariantBroken(Exception):
 
 
 def check(system: PaymentSystem, starting_total: int) -> None:
+    if (not isinstance(starting_total, int)
+            or isinstance(starting_total, bool) or starting_total < 0):
+        raise ValueError(
+            f"starting_total must be an integer >= 0, got {starting_total!r}")
     for name, balance in system.balances.items():
+        if not isinstance(balance, int) or isinstance(balance, bool):
+            raise InvariantBroken(
+                "balance-is-integer",
+                f"{name} balance is {balance!r}, not an integer",
+            )
         if balance < 0:
             raise InvariantBroken(
                 "balance-never-negative",
