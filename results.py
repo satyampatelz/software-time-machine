@@ -101,9 +101,13 @@ def aggregate(summaries: list[dict]) -> dict:
         for cls in CLASSES
     }
     for summary in summaries:
-        for cls in summary["classes"]:
+        # A class name this build does not know (e.g. from a newer
+        # checker) counts as "other" instead of crashing aggregation.
+        classes = [cls if cls in per_class else "other"
+                   for cls in summary["classes"]]
+        for cls in classes:
             per_class[cls]["instances"] += 1
-        for cls in set(summary["classes"]):
+        for cls in set(classes):
             per_class[cls]["seeds"] += 1
             if per_class[cls]["first_seed"] is None:
                 per_class[cls]["first_seed"] = summary["seed"]

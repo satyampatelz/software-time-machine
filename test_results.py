@@ -59,6 +59,15 @@ class AggregateTests(unittest.TestCase):
         ryw = result["per_class"]["history:read-your-writes"]
         self.assertEqual((ryw["seeds"], ryw["first_seed"]), (1, 5))
 
+    def test_unknown_class_counts_as_other_not_crash(self) -> None:
+        result = aggregate([
+            {"seed": 1, "ok": False, "classes": ["brand-new-rule"],
+             "history_bad": False, "events": 5},
+        ])
+        other = result["per_class"]["other"]
+        self.assertEqual((other["seeds"], other["instances"],
+                          other["first_seed"]), (1, 1, 1))
+
     def test_empty(self) -> None:
         result = aggregate([])
         self.assertEqual(result["total"], 0)
