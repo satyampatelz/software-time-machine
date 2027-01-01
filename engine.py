@@ -58,6 +58,8 @@ class Engine:
         return random.Random(derive_seed(self.seed, label))
 
     def schedule(self, at: int, name: str, action: Callable[[], str]) -> None:
+        if not isinstance(at, int) or isinstance(at, bool) or at < 0:
+            raise ValueError(f"event time must be an integer >= 0, got {at!r}")
         # Tie-break derived from the event's identity, not from how many
         # events were scheduled before it: removing an unrelated event
         # leaves this event's position among same-time events unchanged.
@@ -68,10 +70,15 @@ class Engine:
         heapq.heappush(self._queue, Event(at, seq, name, action))
 
     def after(self, delay: int, name: str, action: Callable[[], str]) -> None:
+        if not isinstance(delay, int) or isinstance(delay, bool) or delay < 0:
+            raise ValueError(f"delay must be an integer >= 0, got {delay!r}")
         self.schedule(self.now + delay, name, action)
 
     def run(self, after_each: Callable[[], None] | None = None,
             until: int | None = None) -> None:
+        if until is not None and (not isinstance(until, int)
+                                  or isinstance(until, bool) or until < 0):
+            raise ValueError(f"until must be an integer >= 0, got {until!r}")
         # Locals bound once: this loop runs once per event (~100 per
         # run, tens of thousands per bench), so attribute lookups here
         # are the engine's main cost after the actions themselves.
