@@ -7,6 +7,19 @@ fixed mode at 0/500 in every entry unless stated otherwise.
 
 ## [Unreleased]
 
+### Fixed
+
+- Input validation hardening (suite 375 -> 394 tests): non-integer
+  payment amounts (floats, bools) are rejected by `PaymentSystem`;
+  the invariant checker validates integer balances and starting
+  total; `Engine` and `Simulator` reject negative/non-integer
+  virtual times; failure aggregation counts unknown classes as
+  `other` instead of crashing and breakdown formatting survives
+  zero failure totals; `shrink`, parallel search, `hunt` and
+  `blind_search` validate mode/budget/worker/seed/payment counts
+  as integers in range. New `test_checker.py`, `test_engine.py`
+  and `test_simulator.py` cover the previously untested modules.
+
 ## [0.5.0] - 2026-12-31
 
 Fifth release: three new SDK examples join the ten at v0.4.0 --

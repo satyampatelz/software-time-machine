@@ -668,7 +668,8 @@ self-payment) are rejected before they reach the ledger in both modes.
    `test_outbox.py`, `test_ratelimit.py`,
    `test_cache.py`, `test_twopc.py`,
    `test_session.py`, `test_saga.py`,
-   `test_breaker.py` -- 375 tests,
+   `test_breaker.py`, `test_checker.py`, `test_engine.py`,
+   `test_simulator.py` -- 394 tests,
    including fixed mode surviving 500 seeds with a clean client
    history, replay being bit-identical, hunt beating blind search on
    coverage, targeted scenarios for each fault (expired payment

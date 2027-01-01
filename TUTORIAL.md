@@ -448,12 +448,12 @@ python3 -m unittest discover -p 'test_*.py'
 Expected ending (the time varies with your machine):
 
 ```
-Ran 375 tests in ...s
+Ran 394 tests in ...s
 
 OK
 ```
 
-375 tests cover determinism and replay, every fault, the history
+394 tests cover determinism and replay, every fault, the history
 and serializability checkers, profiles, intensities, node counts,
 the shrinker, hunt, parallel search, the SDK and its examples,
 hardening (invalid input is rejected cleanly, never a crash), and

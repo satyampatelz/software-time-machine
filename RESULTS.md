@@ -488,5 +488,6 @@ breaker still let avg 10.5 of 12 post-recovery requests succeed
 the lock, outbox, rate-limiter, cache and two-phase-commit
 examples, it was 317 tests; with session revocation it was 337;
 with saga compensation it was 356; at v0.5.0, with session
-revocation, saga compensation and the circuit breaker, it is
-375 tests.
+revocation, saga compensation and the circuit breaker, it was
+375 tests; with the input-validation hardening below, it is
+394 tests.
