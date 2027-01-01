@@ -58,5 +58,25 @@ class HuntTests(unittest.TestCase):
         self.assertGreater(len(guided["failures"]), 50)
 
 
+    def test_invalid_budget_and_payments_raise_value_error(self) -> None:
+        for bad in (-1, 2.5, True):
+            with self.assertRaises(ValueError):
+                blind_search("buggy", budget=bad)
+            with self.assertRaises(ValueError):
+                hunt("buggy", budget=bad)
+            with self.assertRaises(ValueError):
+                blind_search("buggy", budget=1, payments=bad)
+            with self.assertRaises(ValueError):
+                hunt("buggy", budget=1, payments=bad)
+
+    def test_zero_budget_tries_no_seeds(self) -> None:
+        blind = blind_search("buggy", budget=0)
+        guided = hunt("buggy", budget=0)
+        self.assertEqual(blind["seeds_tried"], 0)
+        self.assertEqual(blind["failures"], [])
+        self.assertEqual(guided["seeds_tried"], 0)
+        self.assertEqual(guided["failures"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

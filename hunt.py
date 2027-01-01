@@ -61,6 +61,14 @@ class CorpusEntry:
     new_features: int  # features this entry was first to discover
 
 
+def _validate_budget_payments(budget: int, payments: int) -> None:
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 0:
+        raise ValueError(f"budget must be an integer >= 0, got {budget!r}")
+    if not isinstance(payments, int) or isinstance(payments, bool) \
+            or payments < 0:
+        raise ValueError(f"payments must be an integer >= 0, got {payments!r}")
+
+
 def evaluate(genome: Genome, mode: str, nodes: int = 3) -> dict:
     return Cluster(genome.seed, mode, workload=list(genome.workload),
                    nodes=nodes, profile=genome.profile,
@@ -71,8 +79,7 @@ def blind_search(mode: str, budget: int, payments: int = 40,
                  nodes: int = 3, profile: str = "uniform",
                  intensity: str = "normal") -> dict:
     """Baseline: sequential seeds, standard workload, no guidance."""
-    if budget < 0:
-        raise ValueError(f"budget must be >= 0, got {budget}")
+    _validate_budget_payments(budget, payments)
     validate_profile(profile)
     validate_intensity(intensity)
     coverage: set[str] = set()
@@ -220,8 +227,7 @@ def hunt(mode: str, budget: int, payments: int = 40,
     Budget is counted in cluster runs, exactly like blind_search, so
     the comparison is apples-to-apples.
     """
-    if budget < 0:
-        raise ValueError(f"budget must be >= 0, got {budget}")
+    _validate_budget_payments(budget, payments)
     validate_profile(profile)
     validate_intensity(intensity)
     rng = random.Random(derive_seed(hunt_seed, "hunt"))
